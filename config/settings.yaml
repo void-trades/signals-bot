@@ -1,0 +1,289 @@
+# ---------------------------------------------------------------------------
+# EOD Recap settings
+# Everything the scripts need that isn't a secret lives here.
+# Secrets (API keys, webhook URLs) go in .env, never in this file.
+# ---------------------------------------------------------------------------
+
+brand:
+  name: "Liquidity Desk"            # change to your server / brand name
+  model_name: "Session Liquidity Pools"
+  model_version: "v1.16"             # bump whenever STRATEGY.md rules change
+  disclaimer: >-
+    Hypothetical results from a rules-based model applied to historical data.
+    Not financial advice. Past performance does not guarantee future results.
+
+# Sessions and the trading day are defined in exchange time (New York, UTC-5 / UTC-4 in summer).
+timezone: America/New_York
+# Times printed on charts, the summary card and Discord.
+display_timezone: UTC
+theme: dark                         # dark | light
+
+# The trading day being recapped (CME style: opens the evening before).
+day:
+  start: "18:00"                    # previous evening
+  end: "17:00"
+  history_days: 7                   # extra days loaded before the day, for squaring and older pools
+
+# Session windows in exchange time (from the TradingView session indicator, UTC-5).
+sessions:
+  - name: Asia
+    start: "19:00"
+    end: "00:00"                    # ends at midnight, the following calendar day
+  - name: London
+    start: "01:00"
+    end: "06:30"
+  - name: Business
+    start: "08:30"                  # 13:30 UTC in winter (was 07:30); now opens with New York
+    end: "09:30"
+  - name: New York
+    start: "08:30"
+    end: "15:00"
+
+# Default strategy parameters (see STRATEGY.md for what each one means).
+# Prices/distances are in points unless the name says otherwise.
+strategy:
+  timeframe_minutes: 5              # pools are drawn on this timeframe; fills use 1-minute bars
+  atr_period: 14
+
+  # Squaring (how many points one bar is "worth" when measuring angles)
+  square_method: fit                # v1.13 fit: per session, the scale of its review picture (the session's
+                                    #   range in the middle 3/4 of the chart; recap/poolbook.session_fit_scales)
+                                    #   atr (to v1.12) | zigzag
+  square_atr_mult: 1.0              # v1.2: scale = this x median ATR of the chart (0.17 until v1.1)
+  square_lookback_days: 5           # days of history used to estimate the scale
+  zigzag_atr_mult: 4.0              # zigzag method only
+  square_from: end                  # zigzag method only: end | start
+  scale_override: null              # points per bar; set a number to force a fixed scale
+
+  # Session pools
+  min_session_swing_atr: 3.0        # session low-to-high must be at least this many ATRs
+  session_pool_max_age_hours: 72
+
+  # Protection pools and trades
+  min_approach_atr: 4.0             # the move into the session pool must be at least this big
+  min_protection_atr: 0.75          # permissive floor: smaller reversals aren't drawn at all.
+                                    # Whether a reversal is "decent" is judged, not filtered
+                                    # (see the judgement features in STRATEGY.md).
+  stop_rule: pct_capped             # pct_capped | fixed | atr
+  stop_pct_of_pool: 0.15            # pct_capped: stop this share of the protection pool beyond it...
+  stop_buffer_max: 10.0             # ...but never more than this many points
+  stop_buffer: 10.0                 # fixed: always this many points beyond the pool
+  stop_atr_mult: 0.5                # atr: this many 5m ATRs beyond the pool
+  min_risk_ticks: 4                 # sanity floor on entry-to-stop distance
+  min_rr: 1.0                       # skip trades whose target is closer than this many R
+  one_trade_at_a_time: true
+  flatten_at_day_end: true
+
+instruments:
+  NQ:
+    name: "Nasdaq-100 E-mini"
+    source: databento
+    symbol: NQ.v.0                  # continuous front month, rolled by volume
+    tick_size: 0.25
+    tick_value: 5.0                 # USD per tick per contract
+    price_decimals: 2
+    demo_price: 25000
+
+  MGC:
+    name: "Micro Gold"
+    source: databento
+    symbol: MGC.v.0
+    tick_size: 0.1
+    tick_value: 1.0
+    price_decimals: 1
+    demo_price: 4000
+    strategy:
+      stop_buffer: 1.5              # placeholder: confirm the gold equivalent of NQ's 10 points
+      stop_buffer_max: 1.5
+
+  XAUUSD:
+    name: "Gold Spot"
+    source: oanda
+    symbol: XAU_USD
+    tick_size: 0.01
+    tick_value: null                # spot CFD: results shown in points/R only
+    price_decimals: 2
+    demo_price: 4000
+    strategy:
+      stop_buffer: 1.5
+      stop_buffer_max: 1.5
+
+# Which instruments the daily run covers by default.
+run_instruments: [NQ, MGC, XAUUSD]
+
+#Swing detection paramters
+swings:
+  # v1.16 (7 Dec 2026, promoted from training: research/training/state.json): sizes in multiples of recent
+  # volatility (3-minute ATR), not points (recap/swings.sizes)
+  swing_units: atr
+  minor_atr: 2.0             # a turning point: price reverses 2.0 ATR
+  major_atr: 7.0             # big legs
+  protection_min_atr: 2.5    # protection: a move of 2.5+ ATR off a high/low...
+  protection_confirm_atr: 1.0   # ...drawn once price pulls back 1.0 ATR
+  protection_reversal_atr: 2.6  # ...and over after a 2.6 ATR pullback
+  protection_max_bars: 15    # a swing of 15 candles or fewer is a protection pool; longer is a swing pool
+  label_by_bars: true
+  minor_points: 50           # v1.12 point sizes (used only with swing_units: points)
+  major_points: 150
+  min_points: 0
+  protection_min_points: 40
+  min_size_atr: 0
+  max_retrace: 1.0
+  min_efficiency: 0
+  whole_swing: true          # v1.3: draw from the whole swing, not a lower high/higher low inside it
+  # v1.16: rules learnt from Thomas's labels (recap/swings.rule_drops; v null = off)
+  rules:
+  - id: protection_too_few_candles
+    when:
+    - - type
+      - ==
+      - protection
+    - - candles
+      - <=
+      - $v
+    v: 2
+    why: 'Protection swings only 2 candles long are mostly labelled wrong (''not enough of a swing'', ''drawn from part of a swing''): about 24 wrong against about 9 correct and 1 missed. Going up to 3 candles
+      brin'
+  - id: short_swing_into_strong_same_way_trend
+    when:
+    - - trend_before_atr
+      - '>='
+      - 8
+    - - candles
+      - <=
+      - $v
+    v: 8
+    why: Many wrong drawings, minor and protection, are short legs taken from the middle of a strong move already going the same way (trend_before_atr >= 8), with notes like 'drawn from part of a swing' and
+      'b
+  - id: protection_small_with_deep_pullback
+    when:
+    - - type
+      - ==
+      - protection
+    - - pullback
+      - '>='
+      - 0.7
+    - - size_atr
+      - <=
+      - $v
+    v: 2.25
+    why: Wrong protection pools Thomas calls 'not enough of a swing' include several small moves (about 2.1–2.25 ATR) where most of the move was given back inside the swing (pullback 0.75–0.87). The correct
+      sm
+  - id: protection_three_candle_tiny
+    when:
+    - - type
+      - ==
+      - protection
+    - - candles
+      - <=
+      - 3
+    - - size_atr
+      - <=
+      - $v
+    v: 2.25
+    why: 'Protection swings of 3 candles or fewer that are also small (about 2.25 ATR or less) are mostly ones he marked ''not wide enough'' (sizes 1.17, 2.18, 2.24). The rejected ''protection_short_from_extreme'' '
+  - id: protection_small_asian_hour_1
+    when:
+    - - type
+      - ==
+      - protection
+    - - hour_ny
+      - ==
+      - 1
+    - - size_atr
+      - <=
+      - $v
+    v: 3.0
+    why: At NY hour 1, several protection swings marked 'not wide enough' (2.75, 2.77, 2.85 ATR, 3-4 candles, plus 3.14 ATR) are not caught by any kept rule. The correct hour-1 protection swings are all 2.93
+      A
+  - id: asian_long_choppy_minor
+    when:
+    - - type
+      - '!='
+      - protection
+    - - hour_ny
+      - <=
+      - 3
+    - - candles
+      - '>='
+      - 30
+    - - straightness
+      - <=
+      - $v
+    v: 0.35
+    why: Thomas marked several long minor/major swings drawn between 1 and 3 a.m. NY as wrong for too much chop (34c straightness 0.23, 60c 0.25, 58c 0.27, 30c 0.40). With hour <= 3 and candles >= 30, the
+      only
+  - id: protection_very_deep_pullback_from_extre
+    when:
+    - - type
+      - ==
+      - protection
+    - - start_is_extreme
+      - ==
+      - true
+    - - pullback
+      - '>='
+      - $v
+    v: null
+    why: 'A protection swing that starts at the 40-candle extreme and gives back 85% or more of itself inside the swing was marked ''not a wide enough swing'' (up, 3 candles, 5.53 ATR, pullback 0.85). The
+      existin | Off (Thomas, 7 Dec: missed the protection pools at 13 Nov Asia''s high; Claude filters).'
+  - id: protection_late_in_strong_same_way_trend
+    when:
+    - - type
+      - ==
+      - protection
+    - - start_is_extreme
+      - ==
+      - false
+    - - trend_before_atr
+      - '>='
+      - 5
+    - - candles
+      - '>='
+      - $v
+    v: 13
+    why: 'Several wrong protection pools, noted as drawn from a small pullback inside a strong move, come after a strong move in the same direction (trend_before_atr 5.4 to 7.4). They don''t start at an extreme '
+  - id: protection_from_negligible_start_pullbac
+    when:
+    - - type
+      - ==
+      - protection
+    - - start_pullback_depth
+      - <=
+      - $v
+    v: 0.15
+    why: Several wrong protection pools start from a dip or pop that gave back almost none of the move before it. Thomas's notes call these 'insignificant pullback in upswing' (depth 0.06 and 0.15). The lowest
+
+# v1.16 session reviews (promoted from tools/relevance_loop.py + tools/execution_loop.py): Claude picks the
+# relevant pools in hindsight, the trades follow the trained execution rules, the caption follows the trained notes
+review:
+  engine: trained            # trained (v1.16) | pool_book (v1.6-v1.15 picks)
+  stop_atr_frac: 0.1       # stop: the pool's far level + this x the session's average 3-minute ATR
+  max_losses: 1              # at most one losing trade shown per session
+
+# Session reviews (v1.6)
+recap:
+  every_pool: true          # trade every pool, one at a time (false: only pools rated at the draw line)
+  featured_max: 3           # Claude picks up to this many trades per session to show (recap/pick.py)
+
+# Clear Edge Signals notes (recap/signal_note.py): a day qualifies when it had at least min_signals
+# signals, at least min_rate of them worked (ran target_atr x ATR before stop_atr x ATR against, within
+# horizon bars) and at least min_share were on one side. ~1 day in 2-3 weeks (2024-25).
+signals_note:
+  min_signals: 12
+  min_rate: 0.60
+  min_share: 0.65
+  target_atr: 1.0
+  stop_atr: 1.0
+  horizon: 20
+  # Session notes (after each session's review). 2024-25: about 2-3 a week.
+  session_min_signals: 6
+  session_min_share: 0.70      # share of the session's signals on one side
+  session_min_rate: 0.65       # share of those that worked
+  # Fast sessions: price ran (range at least its recent average) and the pool trades caught under
+  # fast_max_capture of the range. Looser bar; the caption says the signals were the way in.
+  fast_min_signals: 5
+  fast_min_share: 0.65
+  fast_min_rate: 0.60
+  fast_max_capture: 0.25
+  max_session_notes: 2         # per day; the day note is skipped if two session notes went out

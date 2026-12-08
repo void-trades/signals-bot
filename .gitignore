@@ -1,0 +1,21 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Generated (re-creatable from data + code)
+output/*
+!output/.gitkeep
+
+# Downloaded market data (licensed; keep it off GitHub)
+data/*
+!data/.gitkeep
+
+# OS clutter
+.DS_Store
+Thumbs.db
+_to_delete/
