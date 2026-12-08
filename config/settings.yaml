@@ -24,20 +24,18 @@ day:
   end: "17:00"
   history_days: 7                   # extra days loaded before the day, for squaring and older pools
 
-# Session windows in exchange time (from the TradingView session indicator, UTC-5).
+# Session windows in exchange time (New York). Signals bot (gold, around the clock): back to back, no gaps, so every
+# signal belongs to a session (the recap bot's NQ windows have gaps between sessions).
 sessions:
   - name: Asia
-    start: "19:00"
-    end: "00:00"                    # ends at midnight, the following calendar day
+    start: "18:00"
+    end: "02:00"                    # ends the following calendar day
   - name: London
-    start: "01:00"
-    end: "06:30"
-  - name: Business
-    start: "08:30"                  # 13:30 UTC in winter (was 07:30); now opens with New York
-    end: "09:30"
+    start: "02:00"
+    end: "08:30"
   - name: New York
     start: "08:30"
-    end: "15:00"
+    end: "17:00"
 
 # Default strategy parameters (see STRATEGY.md for what each one means).
 # Prices/distances are in points unless the name says otherwise.

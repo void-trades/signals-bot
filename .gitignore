@@ -19,3 +19,7 @@ data/*
 .DS_Store
 Thumbs.db
 _to_delete/
+
+# Training / live pictures (re-creatable); labels, lessons and state are kept
+research/signals/pictures/
+research/live/pictures/

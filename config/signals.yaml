@@ -1,0 +1,18 @@
+# Signals bot settings (XAUUSD 3-minute). Optimisation (tools/optimise.py) proposes changes; Thomas promotes them.
+instrument: XAUUSD
+clear_edge:                    # signals/clear_edge.Params (the Pine script's defaults)
+  min_slope_rate: 0.3
+  use_regime: true
+  use_slope: true
+  use_htf: false
+  use_session: false
+trade:
+  stop_atr: 1.5                # stop: entry -/+ this x the 3-minute ATR(14) at the signal candle
+  targets_atr: [2.0]           # target(s): entry +/- these x ATR (more than one: tested in optimisation)
+  max_hours: 8                 # a trade still open after this closes at that candle's close
+judge:
+  use_claude: true
+  timeout: 150
+live:
+  candles: 2500                # 3-minute candles loaded each check (~5 days: the pool book needs history)
+  post_skips: false            # never post skipped signals to Telegram

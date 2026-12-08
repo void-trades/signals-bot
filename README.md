@@ -15,3 +15,29 @@ Reused from the recap bot (C:\eod-recap): `recap/` (data, sessions, swings, pool
 `tools/relevance_loop.py` (Claude's pool relevance).
 
 Setup: `pip install -r requirements.txt`; copy `.env.example` to `.env` and fill it in.
+
+## Pieces
+
+| File | What it does |
+|---|---|
+| `signals/clear_edge.py` | Clear Edge Signals (8 Dec 2026 Pine version): signal, filters, alert (first of back-to-back), cloud/heatmap. Matched TradingView 94/94 buys and sells on 27 Nov - 8 Dec 2026. |
+| `signals/data.py` | OANDA XAU_USD 3-minute candles (history cached by month in `data/oanda/`, live), GC-XAUUSD gap, TradingView CSV reader. |
+| `signals/context.py` | The context at a signal candle, no hindsight: session (back-to-back windows, `config/settings.yaml`), its high/low so far and range levels, the pools standing (24 h or until broken) with size, protection, small-pullback / partial-swing flags, the nearest pool against and behind the trade, recent 15-minute candles; the bigger pools for the picture. |
+| `signals/judge.py` | Claude's take/skip with the rules, its lessons (`vault/Signals.md`) and the model's hint; a scripted stand-in without Claude. |
+| `signals/render.py` | The pictures (TradingView style, recap green/red cloud): the script's view and Claude's view with context. |
+| `signals/outcome.py` | Stop/target play-out (ATR multiples, stop first on a candle reaching both, max hours). |
+| `signals/learn.py` | The model of Thomas's answers and Claude's lesson rewrite. |
+| `tools/replay.py` | Training: the chronological replay, two pictures per signal, t / s / u / q, figures and the [N/5] counter. |
+| `tools/optimise.py` | Stop/target grid on 2022-2025 (labels or all signals); `--test` for the 2026 check at the end. |
+| `signals/live.py` | The live bot (`python -m signals.live [--dry-run]`): new signal -> context -> Claude -> post; follow-ups on target/stop. |
+| `signals/telegram.py`, `tools/telegram_ids.py` | Posting to the VIP signals topic; finding its chat and topic ids. |
+| `tools/setup_task.ps1` | The scheduled task: the live bot every 3 minutes. |
+| `config/signals.yaml` | Signal filters, stop/target, judge and live settings. |
+
+## Getting it running
+1. `.env`: OANDA_TOKEN / OANDA_ENV (from the recap bot), DATABENTO_API_KEY (optional), TELEGRAM_SIGNALS_BOT_TOKEN.
+2. `pip install -r requirements.txt`
+3. Training: `python tools\replay.py --from 2022-01-03 --to 2022-03-31` (downloads and caches the OANDA months it needs).
+4. Telegram: add the bot to the VIP group as an admin, post in the signals topic, `python tools\telegram_ids.py`, put the
+   two ids in `.env`.
+5. Live: `python -m signals.live --dry-run` on a few candles, then `tools\setup_task.ps1` (only once Thomas says go live).

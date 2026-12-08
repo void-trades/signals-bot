@@ -159,7 +159,10 @@ def _label_boxes(ax, fig, texts, pad_px: float = 4) -> list:
     return out
 
 
-SYMBOLS = {"NQ": ("NASDAQ 100 E-mini Futures", "100", "#1e8fd6"), "MGC": ("Micro Gold Futures", "AU", "#c9a54c")}
+SYMBOLS = {"NQ": ("NASDAQ 100 E-mini Futures", "100", "#1e8fd6"), "MGC": ("Micro Gold Futures", "AU", "#c9a54c"),
+           "XAUUSD": ("Gold Spot / U.S. Dollar", "XAU", "#c9a54c")}
+EXCHANGE = {"XAUUSD": "OANDA"}                      # signals bot: OANDA:XAUUSD
+SPREAD = {"XAUUSD": 0.25}                           # bid/ask gap shown on the buttons (points)
 
 
 def _panel_px(fig):
@@ -208,7 +211,7 @@ def _legend(ax, fig, w, instrument, font) -> list:
     # Line 1: logo, name, status dot, OHLC
     circle(16, 12, 9, logo_col)
     text(16, 12.5, logo, 7, "white", ha="center", fontweight="bold")
-    t = text(29, 12, f"{name} · 3 · CME", 16, TV["exec"])
+    t = text(29, 12, f"{name} · 3 · {EXCHANGE.get(instrument, 'CME')}", 16, TV["exec"])
     x_end = (t.get_window_extent(renderer).x1 - X0) / S
     circle(x_end + 15, 12, 8, "#22ab94", alpha=0.18)
     circle(x_end + 15, 12, 3.6, "#22ab94")
