@@ -15,8 +15,8 @@ Entry is the signal candle's close (as the script's strategy mode).
 
 Cloud (drawn on the training pictures): 8/21 EMA cloud, direction latched while price trades inside it;
 proximity heatmap: distance from close to the cloud's nearest edge over 1.5 x ATR(10), linear ramp, 20%
-minimum glow, 0% transparency at full glow, 5 bands fading from the 8 EMA to the 21 EMA, lime #4CFE06 above /
-magenta #FF00FF below.
+minimum glow, 0% transparency at full glow, 5 bands fading from the 8 EMA to the 21 EMA, in the recap bot's green
+(above) / red (below) rather than the script's lime / magenta.
 
 Pine details matched: ta.ema seeded with the first close (pandas ewm adjust=False); ta.atr is an RMA of the
 true range; the HTF EMA uses the 15-minute bar as it stands at each 3-minute close (what a live alert sees).
@@ -28,8 +28,11 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 import pandas as pd
 
-CLOUD_BULL = "#4CFE06"
-CLOUD_BEAR = "#FF00FF"
+# Cloud and EMA line colours: the recap bot's green / red (recap/render/session_chart.TV up/down), not the
+# script's lime / magenta (Thomas, 8 Dec)
+from recap.render.session_chart import TV as _TV   # noqa: E402
+CLOUD_BULL = _TV["up"]
+CLOUD_BEAR = _TV["down"]
 
 
 @dataclass
