@@ -17,7 +17,7 @@ import pandas as pd
 from signals.clear_edge import atr as rma_atr, ema, htf_ema
 
 MENU = {
-    "trigger": {"values": ["pullback", "reclaim", "cross", "breakout"],
+    "trigger": {"values": ["pullback", "reclaim", "cross", "breakout", "sweep"],
                 "help": "pullback: the script's own (close beyond the EMA, low under the previous low for buys, bullish "
                         "candle); reclaim: the candle traded through the EMA and closed back beyond it in the signal's "
                         "direction; cross: close crosses the EMA; breakout: close beyond the EMA and above the highest "
@@ -45,12 +45,43 @@ MENU = {
                          "08:30-15:00; Other: the gaps between)"},
     "cooldown": {"range": [0, 60], "int": True,
                  "help": "after a signal, no further signal the same way for this many candles"},
+    # --- added 9 Dec 2026 from Claude's ideas after run 20261209_1047 (all off by default) ---
+    "sweep_bars": {"range": [3, 40], "int": True,
+                   "help": "sweep trigger only: buy when the low takes out the lowest low of the previous N candles and "
+                           "the candle closes back above that low and above its open (sells mirrored)"},
+    "reclaim_depth": {"range": [0.0, 1.5], "help": "reclaim trigger only: the wick through the EMA at least this x ATR (0: off)"},
+    "min_atr_pts": {"range": [0.0, 6.0], "help": "ATR(14) in points at least this (absolute floor; 0: off)"},
+    "close_loc": {"range": [0.0, 0.95], "help": "buys close in the top part of the candle: (close-low)/(high-low) at least "
+                                               "this; sells mirrored (0: off)"},
+    "htf_slope_bars": {"range": [0, 5], "int": True,
+                       "help": "with the HTF lock on: its EMA, on completed HTF bars only, must have risen (buys) / fallen "
+                               "(sells) over this many bars (0: off)"},
+    "htf2_minutes": {"values": [None, 15, 30, 60, 240], "help": "a second higher-timeframe lock (null: off)"},
+    "htf2_len": {"range": [10, 200], "int": True, "help": "the second lock's EMA length"},
+    "win_start": {"range": [0, 1439], "int": True, "off": True,
+                  "help": "only signals from this ET time (minutes after midnight, e.g. 510 = 08:30; null: off)"},
+    "win_end": {"range": [1, 1440], "int": True, "off": True, "help": "... until this ET time (may wrap past midnight)"},
+    "day_pos_max": {"range": [0.3, 1.0], "off": True,
+                    "help": "position in the trading day's range so far (day starts 18:00 ET): buys only if "
+                            "(close-low)/(high-low) at most this, sells only if at least 1 minus this (null: off)"},
+    "range_bars": {"range": [20, 200], "int": True, "help": "range_pos_max: candles in the recent range"},
+    "range_pos_max": {"range": [0.3, 1.0], "off": True,
+                      "help": "same as day_pos_max but in the range of the last range_bars candles (null: off)"},
+    "vwap_side": {"values": [False, True], "help": "buys close above the session VWAP (tick volume, anchored at the "
+                                                  "session start), sells below"},
+    "vwap_max_atr": {"range": [0.2, 5.0], "off": True, "help": "and at most this x ATR from the VWAP (null: off)"},
 }
+
+ADDED = ("sweep_bars", "reclaim_depth", "min_atr_pts", "close_loc", "htf_slope_bars", "htf2_minutes", "htf2_len",
+         "win_start", "win_end", "day_pos_max", "range_bars", "range_pos_max", "vwap_side", "vwap_max_atr")
 
 DEFAULT = {"trigger": "pullback", "ema_period": 21, "break_bars": 5, "slope_len": 21, "slope_bars": 3,
            "slope_atr": None, "slope_pts": 0.3, "regime_len": 89, "htf_minutes": None, "htf_len": 89,
            "max_ext_atr": None, "min_body": 0.0, "vol_min": 0.0, "vol_max": None,
-           "sessions": ["Asia", "London", "New York", "Other"], "cooldown": 0}
+           "sessions": ["Asia", "London", "New York", "Other"], "cooldown": 0,
+           "sweep_bars": 10, "reclaim_depth": 0.0, "min_atr_pts": 0.0, "close_loc": 0.0, "htf_slope_bars": 0,
+           "htf2_minutes": None, "htf2_len": 60, "win_start": None, "win_end": None, "day_pos_max": None,
+           "range_bars": 80, "range_pos_max": None, "vwap_side": False, "vwap_max_atr": None}
 
 
 def clean(spec: dict) -> dict:
@@ -104,7 +135,35 @@ class Detector:
         self.sess = session_of(df.index)
         self.ph = np.concatenate([[np.nan], self.h[:-1]])
         self.pl = np.concatenate([[np.nan], self.l[:-1]])
-        self._e, self._htf, self._brk = {}, {}, {}
+        self._e, self._htf, self._brk, self._hs = {}, {}, {}, {}
+        et = df.index.tz_convert("America/New_York")
+        self.et_min = np.asarray(et.hour * 60 + et.minute)
+        tday = np.asarray((et + pd.Timedelta(hours=6)).date)          # the trading day starts 18:00 ET
+        dh = pd.Series(self.h).groupby(tday).cummax().to_numpy()
+        dl = pd.Series(self.l).groupby(tday).cummin().to_numpy()
+        self.day_pos = (self.c - dl) / np.where(dh - dl >= self.atr, dh - dl, np.nan)
+        # session VWAP from tick volume, anchored at each session start (Asia 19:00, London 01:00, New York 08:30 ET;
+        # the gaps belong to the session before)
+        m = self.et_min
+        anchor = np.select([m >= 19 * 60, m >= 8 * 60 + 30, m >= 60], [19 * 60, 8 * 60 + 30, 60], 19 * 60)
+        sday = np.asarray((et + pd.Timedelta(hours=5)).date)          # Asia 19:00 belongs to the next date's block
+        key_ = pd.Series(pd.to_datetime(sday).astype("int64") // 86_400_000_000_000 * 10_000 + anchor)
+        vol = df["volume"].to_numpy(dtype=float) if "volume" in df else np.ones(len(df))
+        vol = np.where(vol > 0, vol, 1.0)
+        tp = (self.h + self.l + self.c) / 3
+        num = pd.Series(tp * vol).groupby(key_).cumsum().to_numpy()
+        den = pd.Series(vol).groupby(key_).cumsum().to_numpy()
+        self.vwap = num / den
+
+    def htf_slope(self, minutes: int, n: int, k: int) -> np.ndarray:
+        """EMA(n) on completed `minutes` bars minus the same EMA k completed bars earlier, as known at each close."""
+        if (minutes, n, k) not in self._hs:
+            cl = self.df["close"].resample(f"{minutes}min", label="left", closed="left").last().dropna()
+            e = cl.ewm(span=n, adjust=False).mean()
+            d = (e - e.shift(k)).dropna()
+            d.index = d.index + pd.Timedelta(minutes=minutes) - pd.Timedelta(minutes=3)   # known from its last candle
+            self._hs[(minutes, n, k)] = d.reindex(self.df.index, method="ffill").to_numpy()
+        return self._hs[(minutes, n, k)]
 
     def E(self, n: int) -> np.ndarray:
         if n not in self._e:
@@ -124,6 +183,13 @@ class Detector:
             buy, sell = (l <= e) & (c > e) & (c > o), (h >= e) & (c < e) & (c < o)
         elif t == "cross":
             buy, sell = (c > e) & (pc <= pe), (c < e) & (pc >= pe)
+        elif t == "sweep":
+            n = s["sweep_bars"]
+            if ("sw", n) not in self._brk:
+                self._brk[("sw", n)] = (pd.Series(l).shift(1).rolling(n).min().to_numpy(),
+                                        pd.Series(h).shift(1).rolling(n).max().to_numpy())
+            lo_n, hi_n = self._brk[("sw", n)]
+            buy, sell = (l < lo_n) & (c > lo_n) & (c > o), (h > hi_n) & (c < hi_n) & (c < o)
         else:
             n = s["break_bars"]
             if n not in self._brk:
@@ -131,6 +197,8 @@ class Detector:
                                 pd.Series(l).shift(1).rolling(n).min().to_numpy())
             hh, ll = self._brk[n]
             buy, sell = (c > e) & (c > hh), (c < e) & (c < ll)
+        if t == "reclaim" and s["reclaim_depth"] > 0:
+            buy, sell = buy & ((e - l) >= s["reclaim_depth"] * self.atr), sell & ((h - e) >= s["reclaim_depth"] * self.atr)
         se = self.E(s["slope_len"])
         k = s["slope_bars"]
         rate = (se - np.concatenate([[np.nan] * k, se[:-k]])) / k
@@ -147,6 +215,42 @@ class Detector:
             if kk not in self._htf:
                 self._htf[kk] = htf_ema(self.df, *kk)
             buy, sell = buy & (c > self._htf[kk]), sell & (c < self._htf[kk])
+            if s["htf_slope_bars"]:
+                up = self.htf_slope(s["htf_minutes"], s["htf_len"], s["htf_slope_bars"])
+                buy, sell = buy & (up > 0), sell & (up < 0)
+        if s["htf2_minutes"]:
+            kk = (s["htf2_minutes"], s["htf2_len"])
+            if kk not in self._htf:
+                self._htf[kk] = htf_ema(self.df, *kk)
+            buy, sell = buy & (c > self._htf[kk]), sell & (c < self._htf[kk])
+        if s["min_atr_pts"] > 0:
+            ok = self.atr >= s["min_atr_pts"]
+            buy, sell = buy & ok, sell & ok
+        if s["close_loc"] > 0:
+            rng = np.where(h > l, h - l, np.nan)
+            buy, sell = buy & ((c - l) / rng >= s["close_loc"]), sell & ((h - c) / rng >= s["close_loc"])
+        if s["win_start"] is not None and s["win_end"] is not None:
+            a_, b_ = s["win_start"], s["win_end"]
+            ok = ((self.et_min >= a_) & (self.et_min < b_)) if a_ < b_ else ((self.et_min >= a_) | (self.et_min < b_))
+            buy, sell = buy & ok, sell & ok
+        if s["day_pos_max"] is not None:
+            pos = self.day_pos
+            buy, sell = buy & (pos <= s["day_pos_max"]), sell & (pos >= 1 - s["day_pos_max"])
+        if s["range_pos_max"] is not None:
+            n = s["range_bars"]
+            if ("rp", n) not in self._brk:
+                hh = pd.Series(h).rolling(n, min_periods=n).max().to_numpy()
+                ll = pd.Series(l).rolling(n, min_periods=n).min().to_numpy()
+                self._brk[("rp", n)] = (c - ll) / np.where(hh > ll, hh - ll, np.nan)
+            pos = self._brk[("rp", n)]
+            buy, sell = buy & (pos <= s["range_pos_max"]), sell & (pos >= 1 - s["range_pos_max"])
+        if s["vwap_side"] or s["vwap_max_atr"] is not None:
+            vw = self.vwap
+            if s["vwap_side"]:
+                buy, sell = buy & (c > vw), sell & (c < vw)
+            if s["vwap_max_atr"] is not None:
+                ok = np.abs(c - vw) <= s["vwap_max_atr"] * self.atr
+                buy, sell = buy & ok, sell & ok
         if s["max_ext_atr"] is not None:
             near = np.abs(c - e) <= s["max_ext_atr"] * self.atr
             buy, sell = buy & near, sell & near

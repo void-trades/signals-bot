@@ -43,7 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from signals import data  # noqa: E402
-from signals.detect import DEFAULT, MENU, Detector, clean, key  # noqa: E402
+from signals.detect import ADDED, DEFAULT, MENU, Detector, clean, key  # noqa: E402
 from signals.judge import run_claude  # noqa: E402
 
 TRAIN = ("2022-01-03", "2024-12-31")
@@ -141,7 +141,9 @@ class Lab:
 def random_spec(rng: random.Random) -> dict:
     s = {}
     for k, m in MENU.items():
-        if "values" in m:
+        if k in ADDED and rng.random() < 0.75:                      # the newer filters: mostly off in random settings
+            s[k] = DEFAULT[k]
+        elif "values" in m:
             s[k] = rng.choice(m["values"])
         elif "subset" in m:
             s[k] = list(SESSIONS) if rng.random() < 0.6 else rng.sample(list(SESSIONS), rng.randint(1, 3))
