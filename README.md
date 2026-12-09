@@ -27,8 +27,8 @@ Setup: `pip install -r requirements.txt`; copy `.env.example` to `.env` and fill
 | `signals/render.py` | The pictures (TradingView style, recap green/red cloud): the script's view and Claude's view with context. |
 | `signals/outcome.py` | Stop/target play-out (ATR multiples, stop first on a candle reaching both, max hours). |
 | `signals/learn.py` | The model of Thomas's answers and Claude's lesson rewrite. |
-| `tools/replay.py` | Training: the chronological replay, two pictures per signal, t / s / u / q, figures and the [N/5] counter. |
-| `tools/optimise.py` | Stop/target grid on 2022-2025 (labels or all signals); `--test` for the 2026 check at the end. |
+| `tools/replay.py` | Training, a session at a time in time order: Claude judges each signal at its candle's close; two session pictures (every signal numbered / Claude's takes with the context and projected session highs/lows); Thomas lists the takes that shouldn't have gone through and the skips that should have, by number, with a reason; figures and the [N/5] counter. |
+| `tools/optimise.py` | The script's settings (slope minimum and bars, EMA and regime lengths, HTF lock) on 2022-2025: the most successful signals a day (price runs 2 ATR before 1 ATR against within 2 hours, `config/signals.yaml`) without too many for Claude. No stop/target yet. |
 | `signals/live.py` | The live bot (`python -m signals.live [--dry-run]`): new signal -> context -> Claude -> post; follow-ups on target/stop. |
 | `signals/telegram.py`, `tools/telegram_ids.py` | Posting to the VIP signals topic; finding its chat and topic ids. |
 | `tools/setup_task.ps1` | The scheduled task: the live bot every 3 minutes. |
@@ -41,3 +41,11 @@ Setup: `pip install -r requirements.txt`; copy `.env.example` to `.env` and fill
 4. Telegram: add the bot to the VIP group as an admin, post in the signals topic, `python tools\telegram_ids.py`, put the
    two ids in `.env`.
 5. Live: `python -m signals.live --dry-run` on a few candles, then `tools\setup_task.ps1` (only once Thomas says go live).
+
+## Optimisation loop
+
+`python tools\optimise_loop.py [--rounds N] [--resume output\optimise_loop\<run>]`: the script tests detection
+settings from `signals/detect.MENU`; each round Claude reads the 2022-2024 results and picks what to try next.
+Every signal is judged by one fixed trade (`optimise:` in config/signals.yaml). 2025 is checked once at the end
+(Claude never sees it); 2026 stays locked. Claude's ideas for new detection logic go to `research/optimise/ideas.md`
+and are built into `signals/detect.py` in a working session. Round notes: `vault/Optimise.md`.

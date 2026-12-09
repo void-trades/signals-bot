@@ -6,6 +6,19 @@ clear_edge:                    # signals/clear_edge.Params (the Pine script's de
   use_slope: true
   use_htf: false
   use_session: false
+# What a "successful" signal is for optimising the script (no stop/target yet): price runs run_atr x ATR(14) its way
+# before going against_atr against it, within bars candles (40 = 2 hours)
+success:
+  run_atr: 2.0
+  against_atr: 1.0
+  bars: 40
+# The fixed trade the optimisation loop (tools/optimise_loop.py) judges every signal by, in R (1R = the stop).
+# 3-minute ATR was only ~0.75-1.1 points in 2022-24, so the spread is a big share of a 1-ATR stop: 2 ATR keeps it fair.
+optimise:
+  stop_atr: 2.0
+  rr: 1.5                      # target = 1.5 x the stop (break-even 40% before costs)
+  bars: 80                     # closed at the close after 80 candles (4 hours) if neither is hit
+  cost_pts: 0.2                # spread per trade, points
 trade:
   stop_atr: 1.5                # stop: entry -/+ this x the 3-minute ATR(14) at the signal candle
   targets_atr: [2.0]           # target(s): entry +/- these x ATR (more than one: tested in optimisation)
