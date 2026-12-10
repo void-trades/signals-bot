@@ -67,7 +67,7 @@ VERSIONS = BASE / "lessons"
 SPEC = CHOSEN
 
 
-def set_variant(name: str, start_lessons: str | None) -> None:
+def set_variant(name: str, start_lessons: str | None, overlap: bool = False) -> None:
     """--variant: another signal setting (tools/recent.VARIANTS), with its own context facts, decisions and lessons
     in research/context_loop/<variant>/, so runs on different settings never mix. The variant's lessons start from
     --start-lessons (a saved lessons version), so two runs can start from the same lessons."""
@@ -75,10 +75,13 @@ def set_variant(name: str, start_lessons: str | None) -> None:
     if name not in VARIANTS:
         sys.exit(f"Unknown variant {name}: {', '.join(VARIANTS)}")
     SPEC = VARIANTS[name]
-    if name == "main":
+    if name == "main" and not overlap:
         return
-    vb = BASE / name
-    CTX, DECISIONS, VERSIONS, LESSONS = vb / "contexts", vb / "decisions.jsonl", vb / "lessons", vb / "lessons.md"
+    vb = BASE / (name if name != "main" else "") / ("overlap" if overlap else "")
+    if name != "main":
+        CTX = BASE / name / "contexts"
+    DECISIONS, VERSIONS, LESSONS = vb / "decisions.jsonl", vb / "lessons", vb / "lessons.md"
+    vb.mkdir(parents=True, exist_ok=True)
     if start_lessons and not LESSONS.exists():
         src = Path(start_lessons)
         if not src.exists():
@@ -207,7 +210,7 @@ def lessons() -> str:
     return LESSONS.read_text(encoding="utf-8") if LESSONS.exists() else START_LESSONS
 
 
-def judge_prompt(fact: dict, les: str, args, state: dict | None) -> str:
+def judge_prompt(fact: dict, les: str, args, state: dict | None, kind: str = "entry") -> str:
     f = dict(fact)
     sig = dict(f["signal"])
     buy = sig["side"] == "long"
@@ -215,7 +218,12 @@ def judge_prompt(fact: dict, les: str, args, state: dict | None) -> str:
     sig["stop"] = round(e - args.stop if buy else e + args.stop, 2)
     sig["target"] = round(e + args.target if buy else e - args.target, 2)
     f["signal"] = sig
-    if state:
+    if kind == "entry" and state:                       # overlap mode: other positions already open
+        f["other_open_positions"] = state["open_positions"]
+        task = ("Decide whether to TAKE this signal as a NEW position of its own. Other positions are already open "
+                "(listed in other_open_positions); this one would be managed on its own, with its own stop and target, "
+                "so taking it adds risk on top of them. Take it only if it is a good trade in its own right.")
+    elif state:
         f["open_position"] = state
         task = ("A position is already open the same way, and this signal is at a better price than its first entry. "
                 "Decide whether to ADD one more unit here. If you add, the stop moves to the average entry "
@@ -245,10 +253,10 @@ def limit_reached(why: str) -> bool:
     return "limit" in (why or "").lower()
 
 
-def ask_claude(rec: dict, les: str, args, state: dict | None) -> dict:
+def ask_claude(rec: dict, les: str, args, state: dict | None, kind: str = "entry") -> dict:
     if args.no_claude:
         return {"take": True, "why": "no Claude (test run): take everything", "who": "script"}
-    text, why = run_claude(judge_prompt(rec["fact"], les, args, state), None, args.timeout, model=args.model)
+    text, why = run_claude(judge_prompt(rec["fact"], les, args, state, kind), None, args.timeout, model=args.model)
     if not text and limit_reached(why):
         raise LimitHit(why)                 # 9 Dec: the run carried on "taking by default" for 3,267 signals
     if text:
@@ -262,40 +270,50 @@ def ask_claude(rec: dict, les: str, args, state: dict | None) -> dict:
 
 # ------------------------------------------------------------------ trade management
 class Sim:
-    """Thomas's management, candle by candle: one position, one add at a better price, stop moved to the average
-    entry +/- the stop distance, target fixed from the first entry, time exit, spread per unit. `decide(rec, kind,
-    state)` -> {"take", "why", "who"} for kind "entry" or "add"."""
+    """Thomas's management, candle by candle. One position (overlap False): one add at a better price, stop moved to
+    the average entry +/- the stop distance, target fixed from the first entry, time exit, spread per unit; other
+    signals while it is open are ignored. Overlap (Thomas, 10 Dec): every signal is judged; a taken one opens its own
+    position (positions are told apart by entry), except a signal at a better price than an open position the same way
+    that has had no add yet, which is offered as that position's add (the newest such position), with the add rules
+    unchanged. `decide(rec, kind, state)` -> {"take", "why", "who"} for kind "entry" or "add"."""
 
     def __init__(self, bars: dict, args, decide):
         self.H, self.L, self.C, self.idx = bars["H"], bars["L"], bars["C"], bars["idx"]
         self.args, self.decide = args, decide
+        self.overlap = bool(getattr(args, "overlap", False))
         self.nbars = int(args.hours * 20)
-        self.pos = None
+        self.open: list[dict] = []
         self.rows: list[dict] = []
         self.positions: list[dict] = []
 
-    def _close(self, j: int, reason: str, px: float) -> None:
-        p = self.pos
+    def _close(self, p: dict, j: int, reason: str, px: float) -> None:
         buy = p["side"] == "long"
         pts = sum((px - u) if buy else (u - px) for u in p["units"]) - self.args.cost * len(p["units"])
         self.positions.append({"pid": p["pid"], "side": p["side"], "units": list(p["units"]), "opened": p["i0"],
                                "closed": j, "result": reason, "points": round(pts, 2)})
-        self.pos = None
+        self.open.remove(p)
 
-    def advance(self, upto: int) -> None:
-        p = self.pos
-        if p is None:
-            return
+    def _advance(self, p: dict, upto: int) -> None:
         buy = p["side"] == "long"
         last = min(upto, p["end"], len(self.C) - 1)
         for j in range(p["j"], last + 1):
             if (self.L[j] <= p["stop"]) if buy else (self.H[j] >= p["stop"]):
-                return self._close(j, "stop", p["stop"])
+                return self._close(p, j, "stop", p["stop"])
             if (self.H[j] >= p["tgt"]) if buy else (self.L[j] <= p["tgt"]):
-                return self._close(j, "target", p["tgt"])
+                return self._close(p, j, "target", p["tgt"])
         p["j"] = last + 1
         if upto >= p["end"] and p["end"] <= len(self.C) - 1:
-            self._close(p["end"], "time", float(self.C[p["end"]]))
+            self._close(p, p["end"], "time", float(self.C[p["end"]]))
+
+    def advance(self, upto: int) -> None:
+        for p in list(self.open):
+            self._advance(p, upto)
+
+    def _state(self, p: dict, e: float, i: int) -> dict:
+        buy = p["side"] == "long"
+        return {"side": p["side"], "first_entry": round(p["e1"], 2), "stop": round(p["stop"], 2),
+                "target": round(p["tgt"], 2), "minutes_open": int((i - p["i0"]) * 3), "added": p["added"],
+                "first_entry_points_now": round((e - p["e1"]) if buy else (p["e1"] - e), 2)}
 
     def feed(self, rec: dict) -> None:
         i = rec["_i"]
@@ -303,45 +321,47 @@ class Sim:
         f = rec["fact"]["signal"]
         side, e = f["side"], float(self.C[i])
         base = {"id": rec["id"], "time_uk": f["time_uk"], "side": side, "entry": round(e, 2)}
-        p = self.pos
-        if p is None:
-            kind, state = "entry", None
-        elif side == p["side"] and not p["added"] and ((e < p["e1"]) if side == "long" else (e > p["e1"])):
-            kind = "add"
-            buy = side == "long"
-            now_pts = (e - p["e1"]) if buy else (p["e1"] - e)
-            state = {"side": p["side"], "first_entry": round(p["e1"], 2), "stop": round(p["stop"], 2),
-                     "target": round(p["tgt"], 2), "minutes_open": int((i - p["i0"]) * 3),
-                     "first_entry_points_now": round(now_pts, 2)}
+        better = lambda p: (e < p["e1"]) if side == "long" else (e > p["e1"])   # noqa: E731
+        addable = [p for p in self.open if p["side"] == side and not p["added"] and better(p)]
+        p = None
+        if not self.overlap and self.open:
+            p = self.open[0]
+            if not (p in addable):
+                why = "a position the other way is open" if side != p["side"] else (
+                    "already added" if p["added"] else "a position is open and this price isn't better for an add")
+                self.rows.append({**base, "status": "ignored", "take": None, "why": why, "who": "rules", "pid": p["pid"]})
+                return
+            kind, state = "add", self._state(p, e, i)
+        elif addable:
+            p = max(addable, key=lambda x: x["i0"])
+            kind, state = "add", self._state(p, e, i)
         else:
-            why = "a position the other way is open" if side != p["side"] else (
-                "already added" if p["added"] else "a position is open and this price isn't better for an add")
-            self.rows.append({**base, "status": "ignored", "take": None, "why": why, "who": "rules", "pid": p["pid"]})
-            return
+            kind = "entry"
+            state = ({"open_positions": [self._state(x, e, i) for x in self.open]} if self.overlap and self.open
+                     else None)
         d = self.decide(rec, kind, state)
         row = {**base, "status": kind, **d}
         if d["take"]:
             if kind == "entry":
                 buy = side == "long"
-                self.pos = {"pid": rec["id"], "side": side, "units": [e], "e1": e, "i0": i, "j": i + 1, "end": i + self.nbars,
-                            "stop": e - self.args.stop if buy else e + self.args.stop,
-                            "tgt": e + self.args.target if buy else e - self.args.target, "added": False}
+                p = {"pid": rec["id"], "side": side, "units": [e], "e1": e, "i0": i, "j": i + 1, "end": i + self.nbars,
+                     "stop": e - self.args.stop if buy else e + self.args.stop,
+                     "tgt": e + self.args.target if buy else e - self.args.target, "added": False}
+                self.open.append(p)
             else:
                 p["units"].append(e)
                 p["added"] = True
                 avg = sum(p["units"]) / 2
                 p["stop"] = avg - self.args.stop if side == "long" else avg + self.args.stop
-            row["pid"] = self.pos["pid"]
+            row["pid"] = p["pid"]
         self.rows.append(row)
 
     def finish(self) -> None:
-        if self.pos is not None:
-            self.advance(len(self.C) - 1)
-        if self.pos is not None:
-            p = self.pos
+        self.advance(len(self.C) - 1)
+        for p in list(self.open):
             self.positions.append({"pid": p["pid"], "side": p["side"], "units": list(p["units"]), "opened": p["i0"],
                                    "closed": None, "result": "open", "points": None})
-            self.pos = None
+        self.open = []
 
 
 def load_bars(d0: str, d1: str) -> dict:
@@ -459,7 +479,7 @@ def run_phase(args, phase: str) -> None:
         key = f"{rec['id']}|{kind}"
         if key in have:
             return {k: have[key][k] for k in ("take", "why", "who")}
-        d = ask_claude(rec, state["les"], args, st)
+        d = ask_claude(rec, state["les"], args, st, kind)
         state["calls"] += 1
         row = {"key": key, "id": rec["id"], "kind": kind, "phase": phase, "lessons_version": state["version"], **d}
         with DECISIONS.open("a", encoding="utf-8") as fh:
@@ -500,7 +520,7 @@ def run_phase(args, phase: str) -> None:
     print(f"\n{phase.upper()} {args.start} to {args.end}, {state['calls']} Claude calls this run.")
     print(f"  Claude:              {summary(sim.positions)}")
     print(f"  Every eligible signal: {summary(base.positions)}")
-    var = f" --variant {args.variant}" if args.variant != "main" else ""
+    var = (f" --variant {args.variant}" if args.variant != "main" else "") + (" --overlap" if args.overlap else "")
     print(f"\nFor the chart, the wins/losses and every call: python tools\\context_loop.py report --html{var} "
           f"--from {args.start} --to {args.end}")
 
@@ -658,8 +678,10 @@ def main() -> int:
     ap.add_argument("--variant", default="main", help=f"signal settings: {', '.join(VARIANTS)} (tools/recent.VARIANTS)")
     ap.add_argument("--start-lessons", help="a variant's first run: start from this lessons file "
                                             "(e.g. research/context_loop/lessons/v002.md)")
+    ap.add_argument("--overlap", action="store_true", help="judge every signal; taken ones open their own positions "
+                                                           "(adds unchanged); own decisions and lessons in .../overlap/")
     args = ap.parse_args()
-    set_variant(args.variant, args.start_lessons)
+    set_variant(args.variant, args.start_lessons, args.overlap)
     S = yaml.safe_load((ROOT / "config" / "settings.yaml").read_text(encoding="utf-8"))
     BASE.mkdir(parents=True, exist_ok=True)
     if args.what == "build":
