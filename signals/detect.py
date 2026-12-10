@@ -32,6 +32,8 @@ MENU = {
                   "help": "minimum slope per candle in points, as the Pine script (null: off; ignored if slope_atr set)"},
     "regime_len": {"range": [20, 400], "int": True, "off": True,
                    "help": "close above EMA(regime_len) for buys, below for sells (null: off)"},
+    "regime_open": {"values": [False, True], "help": "the regime filter also needs the candle's OPEN on the right "
+                                                    "side of the regime EMA (Thomas, 10 Dec), not just the close"},
     "htf_minutes": {"values": [None, 15, 30, 60, 240], "help": "higher-timeframe lock: close beyond EMA(htf_len) of this "
                                                               "timeframe (null: off)"},
     "htf_len": {"range": [10, 200], "int": True, "help": "higher-timeframe EMA length"},
@@ -78,7 +80,7 @@ ADDED = ("sweep_bars", "reclaim_depth", "min_atr_pts", "close_loc", "htf_slope_b
 DEFAULT = {"trigger": "pullback", "ema_period": 21, "break_bars": 5, "slope_len": 21, "slope_bars": 3,
            "slope_atr": None, "slope_pts": 0.3, "regime_len": 89, "htf_minutes": None, "htf_len": 89,
            "max_ext_atr": None, "min_body": 0.0, "vol_min": 0.0, "vol_max": None,
-           "sessions": ["Asia", "London", "New York", "Other"], "cooldown": 0,
+           "sessions": ["Asia", "London", "New York", "Other"], "cooldown": 0, "regime_open": False,
            "sweep_bars": 10, "reclaim_depth": 0.0, "min_atr_pts": 0.0, "close_loc": 0.0, "htf_slope_bars": 0,
            "htf2_minutes": None, "htf2_len": 60, "win_start": None, "win_end": None, "day_pos_max": None,
            "range_bars": 80, "range_pos_max": None, "vwap_side": False, "vwap_max_atr": None}
@@ -210,6 +212,8 @@ class Detector:
         if s["regime_len"]:
             r = self.E(s["regime_len"])
             buy, sell = buy & (c > r), sell & (c < r)
+            if s.get("regime_open"):
+                buy, sell = buy & (o > r), sell & (o < r)
         if s["htf_minutes"]:
             kk = (s["htf_minutes"], s["htf_len"])
             if kk not in self._htf:

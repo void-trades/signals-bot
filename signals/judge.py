@@ -50,7 +50,9 @@ def baseline(ctx: dict) -> tuple[bool, str]:
     return True, "room to the next pool against it"
 
 
-def run_claude(prompt: str, image: Path | None, timeout: int = 150) -> tuple[str | None, str]:
+def run_claude(prompt: str, image: Path | None, timeout: int = 150, model: str | None = None) -> tuple[str | None, str]:
+    """One `claude -p` call. `model`: e.g. "sonnet" or "haiku" (cheaper on the usage limit); None = Claude Code's
+    default."""
     exe = shutil.which("claude")
     if not exe:
         return None, "Claude Code (`claude`) isn't on PATH"
@@ -60,6 +62,8 @@ def run_claude(prompt: str, image: Path | None, timeout: int = 150) -> tuple[str
             shutil.copy(image, Path(tmp) / "chart.png")
             args = [exe, "-p", "--output-format", "json", "--max-turns", "4", "--allowedTools", "Read"]
             prompt = "First open chart.png in this folder with the Read tool and look at it.\n\n" + prompt
+        if model:
+            args += ["--model", model]
         try:
             r = subprocess.run(args, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=tmp,
                                encoding="utf-8", creationflags=NO_WINDOW)

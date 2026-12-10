@@ -48,7 +48,7 @@ from signals.clear_edge import ema, htf_ema  # noqa: E402
 from signals.context import Book  # noqa: E402
 from signals.detect import Detector  # noqa: E402
 from signals.judge import run_claude  # noqa: E402
-from recent import CHOSEN, play  # noqa: E402
+from recent import CHOSEN, STOP_PTS, TARGET_PTS, play  # noqa: E402
 
 BASE = ROOT / "research" / "context_loop"
 CTX = BASE / "contexts"
@@ -87,7 +87,7 @@ def build(args, S: dict) -> None:
     det = Detector(df)
     b, s = det.alerts(CHOSEN)
     e34 = ema(c, CHOSEN["ema_period"])
-    htf = htf_ema(df, CHOSEN["htf_minutes"], CHOSEN["htf_len"])
+    htf = htf_ema(df, 240, 89)                 # the 4-hour 89 EMA as context (the signal no longer needs it)
     side34 = np.sign(c - e34)
     sideH = np.sign(c - htf)
     ch34 = np.flatnonzero(side34[1:] != side34[:-1]) + 1
@@ -189,10 +189,22 @@ def judge_prompt(fact: dict, les: str, stop: float, target: float, hours: float)
         'Reply with JSON only: {"take": true|false, "why": "one short sentence naming the deciding fact"}')
 
 
+class LimitHit(Exception):
+    pass
+
+
+def limit_reached(why: str) -> bool:
+    w = (why or "").lower()
+    return "limit" in w
+
+
 def judge(rec: dict, les: str, args) -> dict:
     if args.no_claude:
         return {"take": True, "why": "no Claude (test run): take everything", "who": "script"}
-    text, why = run_claude(judge_prompt(rec["fact"], les, args.stop, args.target, args.hours), None, args.timeout)
+    text, why = run_claude(judge_prompt(rec["fact"], les, args.stop, args.target, args.hours), None, args.timeout,
+                           model=args.model)
+    if not text and limit_reached(why):
+        raise LimitHit(why)                 # 9 Dec: the run carried on "taking by default" for 3,267 signals
     if text:
         try:
             j = json.loads(text[text.find("{"): text.rfind("}") + 1])
@@ -238,7 +250,9 @@ def review(window: list[dict], les: str, version: int, args) -> str | None:
         "pools), with numbers where they help. No dates or specific prices. At most 25 short bullet points. Remember "
         "that taking is the default: a skip needs a reason.\n\n"
         "Reply with the new lessons only, as markdown bullet points.")
-    text, _ = run_claude(prompt, None, args.timeout * 2)
+    text, why = run_claude(prompt, None, args.timeout * 2, model=args.review_model)
+    if not text and limit_reached(why):
+        raise LimitHit(why)
     if not text or "-" not in text:
         return None
     VERSIONS.mkdir(parents=True, exist_ok=True)
@@ -296,19 +310,42 @@ def run_phase(args, phase: str) -> None:
         les = lessons()
         new = [r for r in todo if r["id"] not in have]
         if new:
+            stopped = None
+
+            def one(r):
+                nonlocal stopped
+                if stopped:
+                    return None
+                try:
+                    return judge(r, les, args)
+                except LimitHit as e:
+                    stopped = str(e)
+                    return None
             with ThreadPoolExecutor(args.parallel) as ex:
-                calls = list(ex.map(lambda r: judge(r, les, args), new))
+                calls = list(ex.map(one, new))
             with DECISIONS.open("a", encoding="utf-8") as f:
                 for r, d in zip(new, calls):
+                    if d is None:
+                        continue                 # not judged: left for the next run
                     row = {"id": r["id"], "phase": phase, "lessons_version": version, **d, "_outcome": r["_outcome"]}
                     f.write(json.dumps(row) + "\n")
                     have[r["id"]] = row
+            if stopped:
+                print(f"\nStopped: Claude's usage limit ({stopped}). Everything judged so far is saved; run the same "
+                      f"command again once the limit resets and it carries on from here.")
+                return
         rows = [{**r, **{k: have[r["id"]][k] for k in ("take", "why")}} for r in todo]
         allrows += rows
         st = stats(rows)
         print(say(st, f"  window {w}/{len(windows)} ({wd[0]} to {wd[-1]})"))
         if phase == "train" and new and w < len(windows) + 1:
-            if review(rows, les, version + 1, args):
+            try:
+                ok = review(rows, les, version + 1, args)
+            except LimitHit as e:
+                print(f"\nStopped before this window's review: Claude's usage limit ({e}). Run the same command again "
+                      f"once it resets.")
+                return
+            if ok:
                 version += 1
                 print(f"    lessons rewritten -> version {version}")
     print("\n" + say(stats(allrows), f"{phase.upper()} {args.start} to {args.end}"))
@@ -344,11 +381,14 @@ def main() -> int:
     ap.add_argument("--to", dest="end")
     ap.add_argument("--window", type=int, default=10, help="trading days per window (train: lessons updated after each)")
     ap.add_argument("--parallel", type=int, default=4)
-    ap.add_argument("--stop", type=float, default=10)
-    ap.add_argument("--target", type=float, default=20)
+    ap.add_argument("--stop", type=float, default=STOP_PTS)
+    ap.add_argument("--target", type=float, default=TARGET_PTS)
     ap.add_argument("--hours", type=float, default=8)
     ap.add_argument("--cost", type=float, default=0.2)
     ap.add_argument("--timeout", type=int, default=150)
+    ap.add_argument("--model", default="haiku", help="model for the per-signal calls (haiku is far cheaper on the "
+                                                    "usage limit; sonnet / opus for better calls)")
+    ap.add_argument("--review-model", default="sonnet", help="model for the lesson rewrite after each window")
     ap.add_argument("--no-claude", action="store_true")
     args = ap.parse_args()
     S = yaml.safe_load((ROOT / "config" / "settings.yaml").read_text(encoding="utf-8"))

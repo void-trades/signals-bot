@@ -26,8 +26,12 @@ sys.path.insert(0, str(ROOT))
 from signals import data  # noqa: E402
 from signals.detect import DEFAULT, Detector  # noqa: E402
 
-CHOSEN = {**DEFAULT, "trigger": "pullback", "ema_period": 34, "regime_len": 200, "slope_len": 13, "slope_bars": 8,
-          "slope_pts": 0.2, "slope_atr": None, "htf_minutes": 240, "htf_len": 89}
+# Thomas, 10 Dec: EMA 34, regime EMA 72 with the candle's open AND close on the right side, slope EMA 13 over 8 bars
+# at 0.2 points a bar, no HTF lock; traded with a 15-point stop and a 40-point target.
+# (Before: regime 200, HTF lock 240-min 89 EMA, 10 / 20.)
+CHOSEN = {**DEFAULT, "trigger": "pullback", "ema_period": 34, "regime_len": 72, "regime_open": True, "slope_len": 13,
+          "slope_bars": 8, "slope_pts": 0.2, "slope_atr": None, "htf_minutes": None}
+STOP_PTS, TARGET_PTS = 15.0, 40.0
 
 
 def play(H, L, C, i, side, stop, target, bars):
@@ -56,8 +60,8 @@ def main() -> int:
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--from", dest="start")
     ap.add_argument("--to", dest="end")
-    ap.add_argument("--stop", type=float, default=10)
-    ap.add_argument("--target", type=float, default=20)
+    ap.add_argument("--stop", type=float, default=STOP_PTS)
+    ap.add_argument("--target", type=float, default=TARGET_PTS)
     ap.add_argument("--hours", type=float, default=8)
     ap.add_argument("--cost", type=float, default=0.2)
     args = ap.parse_args()
@@ -84,7 +88,7 @@ def main() -> int:
     tb.to_csv(out, index=False)
     pd.set_option("display.width", 200)
     pd.set_option("display.max_rows", 500)
-    print(f"Clear Edge: EMA 34, regime 200, slope EMA 13 / 8 bars / 0.2 pts, HTF 240-min 89 EMA. Stop {args.stop:g}, "
+    print(f"Clear Edge: EMA 34, regime 72 (open and close), slope EMA 13 / 8 bars / 0.2 pts, no HTF lock. Stop {args.stop:g}, "
           f"target {args.target:g} points, closed after {args.hours:g} h, {args.cost:g} pts spread.")
     print(f"{d0:%d %b %Y} to {(d1 - pd.Timedelta(days=1)):%d %b %Y}\n")
     if tb.empty:
