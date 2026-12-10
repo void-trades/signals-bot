@@ -31,7 +31,7 @@ from signals.detect import DEFAULT, Detector  # noqa: E402
 # (Before: regime 200, HTF lock 240-min 89 EMA, 10 / 20.)
 CHOSEN = {**DEFAULT, "trigger": "pullback", "ema_period": 34, "regime_len": 72, "regime_open": True, "slope_len": 13,
           "slope_bars": 8, "slope_pts": 0.2, "slope_atr": None, "htf_minutes": None}
-STOP_PTS, TARGET_PTS = 15.0, 40.0
+STOP_PTS, TARGET_PTS = 10.0, 20.0     # Thomas, 10 Dec: 10 / 20 with one add (tools/context_loop.py)
 
 
 def play(H, L, C, i, side, stop, target, bars):

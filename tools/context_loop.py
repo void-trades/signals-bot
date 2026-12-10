@@ -3,11 +3,19 @@
   python tools\\context_loop.py build                       # context facts for every signal (once, a few minutes)
   python tools\\context_loop.py train                       # 2024: Claude judges, then reviews each window, lessons improve
   python tools\\context_loop.py test                        # 2025 with the lessons frozen: the honest score
-  python tools\\context_loop.py report                      # taken vs all vs skipped, so far
+  python tools\\context_loop.py report                      # in the terminal
+  python tools\\context_loop.py report --html --from 2024-01-01 --to 2024-01-08   # P&L chart, wins/losses, every call
   python tools\\context_loop.py train --from 2023-01-01 --to 2023-12-31     # more training (carries the lessons on)
 
-Signals: the Clear Edge script with the chosen settings (tools/recent.CHOSEN), nothing on top. Every signal is the same
-trade: stop --stop / target --target points, closed after --hours, minus the spread.
+Signals: the Clear Edge script with the chosen settings (tools/recent.CHOSEN), nothing on top.
+
+Trade management (Thomas, 10 Dec), the way members trade the channel: one position at a time. A signal when no
+position is open: Claude decides whether to take it (stop --stop, target --target points from the entry). While it is
+open, a signal the same way at a BETTER price for an add (higher for a sell, lower for a buy) can be added once if Claude
+says so: the stop moves to the average entry +/- the stop distance, the target stays --target points from the first
+entry. Every other signal while a position is open is ignored (no Claude call). Closed at the stop, the target, or after
+--hours from the first entry; --cost points of spread per unit. Taking every eligible signal under the same rules is the
+baseline Claude has to beat.
 
 What Claude sees for a signal (all known at the signal candle's close, nothing after it):
   - the day so far (trading day from 18:00 ET): open, high, low, range, the average daily range of the last 10 days,
@@ -18,12 +26,13 @@ What Claude sees for a signal (all known at the signal candle's close, nothing a
   - the run: how long price has been on this side of the 34 EMA and of the 4-hour 89 EMA, how far it has run since, and
     how far it has pulled back from the run's extreme;
   - the session pools (the recap bot's pool book): the nearest pool against the trade, the nearest behind it, and the
-    bigger pools standing.
+    bigger pools standing;
+  - for an add: the open position (side, first entry, stop, target, how long it has been open, points so far).
 
-The loop (train): signals are judged in chronological windows of --window trading days (4 at a time, in parallel).
-After each window Claude is shown its own calls with the results, and rewrites its lessons (vault/ContextLessons.md;
-every version kept in research/context_loop/lessons/). The next window is judged with the new lessons. Test: the same,
-with the lessons frozen. The measure: does skipping remove more losing trades (points) than winning ones?
+The loop (train): signals are judged in time order, in windows of --window trading days. After each window Claude is
+shown its own calls with what each entry did, and rewrites its lessons (vault/ContextLessons.md; every version kept in
+research/context_loop/lessons/). Test: the same, with the lessons frozen. If Claude's usage limit is hit the run stops
+and saves; the same command carries on.
 """
 from __future__ import annotations
 
@@ -177,15 +186,33 @@ def lessons() -> str:
     return LESSONS.read_text(encoding="utf-8") if LESSONS.exists() else START_LESSONS
 
 
-def judge_prompt(fact: dict, les: str, stop: float, target: float, hours: float) -> str:
+def judge_prompt(fact: dict, les: str, args, state: dict | None) -> str:
+    f = dict(fact)
+    sig = dict(f["signal"])
+    buy = sig["side"] == "long"
+    e = float(sig["entry"])
+    sig["stop"] = round(e - args.stop if buy else e + args.stop, 2)
+    sig["target"] = round(e + args.target if buy else e - args.target, 2)
+    f["signal"] = sig
+    if state:
+        f["open_position"] = state
+        task = ("A position is already open the same way, and this signal is at a better price than its first entry. "
+                "Decide whether to ADD one more unit here. If you add, the stop moves to the average entry "
+                f"{'minus' if buy else 'plus'} {args.stop:g} points and the target stays {args.target:g} points from the "
+                "first entry, so a stop-out loses on both units. Add only when the context says the move is likely to "
+                "carry on to the target.")
+    else:
+        task = ("No position is open. Decide whether to TAKE this signal. While a position is open, later signals are "
+                "ignored (except one add at a better price), so taking a weak signal can also block a better one.")
     return (
         "You filter live trading signals on XAUUSD (gold, 3-minute candles) for RogueTrader's VIP channel. A Clear Edge "
-        "signal (a trend pullback entry) has just fired on the close of the latest candle. Every signal is the same "
-        f"trade: entry at that close, stop {stop:g} points, target {target:g} points, closed after {hours:g} hours if "
-        "neither is hit. Decide whether to take it. Skipping a trade that would have won costs as much as taking one "
-        "that loses, so skip only when the context gives a concrete reason.\n\n"
+        "signal (a trend pullback entry) has just fired on the close of the latest candle. Trade management: entry at "
+        f"that close, stop {args.stop:g} points, target {args.target:g} points, closed after {args.hours:g} hours if "
+        f"neither is hit; one position at a time, at most one add.\n{task}\n"
+        "Skipping a trade that would have won costs as much as taking one that loses: skip only with a concrete reason "
+        "from the context.\n\n"
         f"Your lessons so far:\n{les}\n\n"
-        f"The signal and the market context at its close (nothing after it is known):\n{json.dumps(fact, indent=1)}\n\n"
+        f"The signal and the market context at its close (nothing after it is known):\n{json.dumps(f, indent=1)}\n\n"
         'Reply with JSON only: {"take": true|false, "why": "one short sentence naming the deciding fact"}')
 
 
@@ -194,15 +221,13 @@ class LimitHit(Exception):
 
 
 def limit_reached(why: str) -> bool:
-    w = (why or "").lower()
-    return "limit" in w
+    return "limit" in (why or "").lower()
 
 
-def judge(rec: dict, les: str, args) -> dict:
+def ask_claude(rec: dict, les: str, args, state: dict | None) -> dict:
     if args.no_claude:
         return {"take": True, "why": "no Claude (test run): take everything", "who": "script"}
-    text, why = run_claude(judge_prompt(rec["fact"], les, args.stop, args.target, args.hours), None, args.timeout,
-                           model=args.model)
+    text, why = run_claude(judge_prompt(rec["fact"], les, args, state), None, args.timeout, model=args.model)
     if not text and limit_reached(why):
         raise LimitHit(why)                 # 9 Dec: the run carried on "taking by default" for 3,267 signals
     if text:
@@ -211,44 +236,165 @@ def judge(rec: dict, les: str, args) -> dict:
             return {"take": bool(j.get("take", True)), "why": str(j.get("why", ""))[:240], "who": "claude"}
         except json.JSONDecodeError:
             pass
-    return {"take": True, "why": f"(no decision: {why}) taken by default", "who": "default"}
+    return {"take": False, "why": f"(no decision: {why}) not taken", "who": "default"}
 
 
-def review(window: list[dict], les: str, version: int, args) -> str | None:
-    """Claude sees its calls in the window with the results and rewrites its lessons."""
+# ------------------------------------------------------------------ trade management
+class Sim:
+    """Thomas's management, candle by candle: one position, one add at a better price, stop moved to the average
+    entry +/- the stop distance, target fixed from the first entry, time exit, spread per unit. `decide(rec, kind,
+    state)` -> {"take", "why", "who"} for kind "entry" or "add"."""
+
+    def __init__(self, bars: dict, args, decide):
+        self.H, self.L, self.C, self.idx = bars["H"], bars["L"], bars["C"], bars["idx"]
+        self.args, self.decide = args, decide
+        self.nbars = int(args.hours * 20)
+        self.pos = None
+        self.rows: list[dict] = []
+        self.positions: list[dict] = []
+
+    def _close(self, j: int, reason: str, px: float) -> None:
+        p = self.pos
+        buy = p["side"] == "long"
+        pts = sum((px - u) if buy else (u - px) for u in p["units"]) - self.args.cost * len(p["units"])
+        self.positions.append({"pid": p["pid"], "side": p["side"], "units": list(p["units"]), "opened": p["i0"],
+                               "closed": j, "result": reason, "points": round(pts, 2)})
+        self.pos = None
+
+    def advance(self, upto: int) -> None:
+        p = self.pos
+        if p is None:
+            return
+        buy = p["side"] == "long"
+        last = min(upto, p["end"], len(self.C) - 1)
+        for j in range(p["j"], last + 1):
+            if (self.L[j] <= p["stop"]) if buy else (self.H[j] >= p["stop"]):
+                return self._close(j, "stop", p["stop"])
+            if (self.H[j] >= p["tgt"]) if buy else (self.L[j] <= p["tgt"]):
+                return self._close(j, "target", p["tgt"])
+        p["j"] = last + 1
+        if upto >= p["end"] and p["end"] <= len(self.C) - 1:
+            self._close(p["end"], "time", float(self.C[p["end"]]))
+
+    def feed(self, rec: dict) -> None:
+        i = rec["_i"]
+        self.advance(i)
+        f = rec["fact"]["signal"]
+        side, e = f["side"], float(self.C[i])
+        base = {"id": rec["id"], "time_uk": f["time_uk"], "side": side, "entry": round(e, 2)}
+        p = self.pos
+        if p is None:
+            kind, state = "entry", None
+        elif side == p["side"] and not p["added"] and ((e < p["e1"]) if side == "long" else (e > p["e1"])):
+            kind = "add"
+            buy = side == "long"
+            now_pts = (e - p["e1"]) if buy else (p["e1"] - e)
+            state = {"side": p["side"], "first_entry": round(p["e1"], 2), "stop": round(p["stop"], 2),
+                     "target": round(p["tgt"], 2), "minutes_open": int((i - p["i0"]) * 3),
+                     "first_entry_points_now": round(now_pts, 2)}
+        else:
+            why = "a position the other way is open" if side != p["side"] else (
+                "already added" if p["added"] else "a position is open and this price isn't better for an add")
+            self.rows.append({**base, "status": "ignored", "take": None, "why": why, "who": "rules", "pid": p["pid"]})
+            return
+        d = self.decide(rec, kind, state)
+        row = {**base, "status": kind, **d}
+        if d["take"]:
+            if kind == "entry":
+                buy = side == "long"
+                self.pos = {"pid": rec["id"], "side": side, "units": [e], "e1": e, "i0": i, "j": i + 1, "end": i + self.nbars,
+                            "stop": e - self.args.stop if buy else e + self.args.stop,
+                            "tgt": e + self.args.target if buy else e - self.args.target, "added": False}
+            else:
+                p["units"].append(e)
+                p["added"] = True
+                avg = sum(p["units"]) / 2
+                p["stop"] = avg - self.args.stop if side == "long" else avg + self.args.stop
+            row["pid"] = self.pos["pid"]
+        self.rows.append(row)
+
+    def finish(self) -> None:
+        if self.pos is not None:
+            self.advance(len(self.C) - 1)
+        if self.pos is not None:
+            p = self.pos
+            self.positions.append({"pid": p["pid"], "side": p["side"], "units": list(p["units"]), "opened": p["i0"],
+                                   "closed": None, "result": "open", "points": None})
+            self.pos = None
+
+
+def load_bars(d0: str, d1: str) -> dict:
+    a = pd.Timestamp(d0, tz="UTC") - pd.Timedelta(days=3)
+    b = min(pd.Timestamp(d1, tz="UTC") + pd.Timedelta(days=4), pd.Timestamp("2026-01-01", tz="UTC"))
+    df = data.load(a.to_pydatetime(), b.to_pydatetime())
+    df = df[df.index < pd.Timestamp("2026-01-01", tz="UTC")]
+    return {"H": df["high"].to_numpy(float), "L": df["low"].to_numpy(float), "C": df["close"].to_numpy(float),
+            "idx": df.index}
+
+
+def attach_index(recs: list[dict], bars: dict) -> list[dict]:
+    pos = bars["idx"].get_indexer(pd.to_datetime([r["id"] for r in recs], utc=True))
+    out = []
+    for r, i in zip(recs, pos):
+        if i >= 0:
+            out.append({**r, "_i": int(i)})
+    return out
+
+
+def standalone(rec: dict, bars: dict, args) -> tuple[str, float]:
+    """What one unit from this entry did on its own (for the review and the report)."""
+    res, _, pts = play(bars["H"], bars["L"], bars["C"], rec["_i"], rec["fact"]["signal"]["side"], args.stop,
+                       args.target, int(args.hours * 20))
+    return res, round(pts - args.cost, 2)
+
+
+# ------------------------------------------------------------------ the loop
+def done() -> dict:
+    if not DECISIONS.exists():
+        return {}
+    return {d["key"]: d for d in map(json.loads, DECISIONS.read_text(encoding="utf-8").splitlines()) if "key" in d}
+
+
+def review(rows: list[dict], recs_by_id: dict, bars: dict, les: str, version: int, args) -> str | None:
+    """Claude sees its calls in the window with what each entry did, and rewrites its lessons."""
     if args.no_claude:
         return None
-    lines = []
-    for r in window:
-        f, oc = r["fact"], r["_outcome"]
-        brief = {"signal": f"{f['signal']['side']} {f['signal']['time_uk']}",
-                 "day": {k: f["day"].get(k) for k in ("share_of_avg_range_used", "room_to_projection_in_trade_direction",
-                                                      "entry_position_in_day_range_0low_1high")},
-                 "session": {k: f["session"].get(k) for k in ("name", "minutes_in", "room_to_target_level_points",
-                                                              "range_so_far")},
-                 "run": f["run"],
-                 "against": f["pools"]["nearest_against"] and {k: f["pools"]["nearest_against"].get(k)
-                                                               for k in ("type", "distance_points", "swing_points", "protects")},
-                 "behind": f["pools"]["nearest_behind"] and {k: f["pools"]["nearest_behind"].get(k)
-                                                             for k in ("type", "distance_points", "swing_points")},
-                 "you": ("TOOK" if r["take"] else "SKIPPED") + f": {r['why']}",
-                 "result": f"{oc['result']} {oc['points']:+.1f} pts"}
-        lines.append(json.dumps(brief))
-    st = stats(window)
+    lines, took, skipped = [], [], []
+    for r in rows:
+        if r["status"] == "ignored" or r.get("who") != "claude":
+            continue
+        rec = recs_by_id[r["id"]]
+        f = rec["fact"]
+        res, pts = standalone(rec, bars, args)
+        (took if r["take"] else skipped).append(pts)
+        lines.append(json.dumps({
+            "signal": f"{f['signal']['side']} {f['signal']['time_uk']} ({r['status']})",
+            "day": {k: f["day"].get(k) for k in ("share_of_avg_range_used", "room_to_projection_in_trade_direction",
+                                                 "entry_position_in_day_range_0low_1high")},
+            "session": {k: f["session"].get(k) for k in ("name", "minutes_in", "room_to_target_level_points",
+                                                         "range_so_far")},
+            "run": f["run"],
+            "against": f["pools"]["nearest_against"] and {k: f["pools"]["nearest_against"].get(k)
+                                                          for k in ("type", "distance_points", "swing_points", "protects")},
+            "behind": f["pools"]["nearest_behind"] and {k: f["pools"]["nearest_behind"].get(k)
+                                                        for k in ("type", "distance_points", "swing_points")},
+            "you": ("TOOK" if r["take"] else "SKIPPED") + f": {r['why']}",
+            "what_one_unit_from_here_did": f"{res} {pts:+.1f} pts"}))
+    if not lines:
+        return None
+    w = lambda xs: f"{len(xs)} ({sum(1 for x in xs if x > 0)} won, {sum(x for x in xs):+.1f} pts)"   # noqa: E731
     prompt = (
-        "You are improving your own filter for gold (XAUUSD 3-minute) Clear Edge signals. Each signal is a fixed trade "
-        f"(stop {args.stop:g} pts, target {args.target:g} pts, {args.hours:g} h limit). Below are your calls over the "
-        "last window and what each trade actually did (you could not see the results when you judged).\n\n"
-        f"The window: {st['n']} signals. Taking all: {st['all_pts']:+.1f} pts. Your takes: {st['taken']} "
-        f"({st['taken_pts']:+.1f} pts). Your skips: {st['skipped']} ({st['skipped_pts']:+.1f} pts; "
-        f"{st['skipped_winners']} winners and {st['skipped_losers']} losers skipped).\n\n"
+        "You are improving your own filter for gold (XAUUSD 3-minute) Clear Edge signals. Management: one position at "
+        f"a time, stop {args.stop:g} pts, target {args.target:g} pts, {args.hours:g} h limit, one add at a better "
+        "price. Below are your calls over the last window and what one unit from each entry did (you could not see "
+        f"this when you judged). Takes: {w(took)}. Skips: {w(skipped)}.\n\n"
         f"Your lessons used in this window:\n{les}\n\n"
         "Your calls and the results:\n" + "\n".join(lines) + "\n\n"
-        "Rewrite your lessons so that future calls skip more losers and fewer winners. Keep lessons that worked, drop "
-        "or narrow ones that skipped winners, add new ones only where several trades show the same pattern (one trade "
-        "is noise). Each lesson must use facts you are given at the signal close (day, session, projections, run, "
-        "pools), with numbers where they help. No dates or specific prices. At most 25 short bullet points. Remember "
-        "that taking is the default: a skip needs a reason.\n\n"
+        "Rewrite your lessons so that future calls skip more losers and fewer winners, and add only when it pays. Keep "
+        "lessons that worked, drop or narrow ones that skipped winners, add new ones only where several trades show the "
+        "same pattern (one trade is noise). Each lesson must use facts you are given at the signal close (day, session, "
+        "projections, run, pools, the open position), with numbers where they help. No dates or specific prices. At "
+        "most 25 short bullet points. Taking is the default: a skip needs a reason.\n\n"
         "Reply with the new lessons only, as markdown bullet points.")
     text, why = run_claude(prompt, None, args.timeout * 2, model=args.review_model)
     if not text and limit_reached(why):
@@ -262,115 +408,212 @@ def review(window: list[dict], les: str, version: int, args) -> str | None:
     return text
 
 
-# ------------------------------------------------------------------ scoring
-def stats(rows: list[dict]) -> dict:
-    pts = np.array([r["_outcome"]["points"] for r in rows if r["_outcome"]["result"] != "open"])
-    tk = np.array([r["take"] for r in rows if r["_outcome"]["result"] != "open"], bool)
-    n = len(pts)
-    win = pts > 0
-    return {"n": n, "all_pts": float(pts.sum()), "all_per": float(pts.mean()) if n else 0.0,
-            "all_win": float(win.mean()) if n else 0.0,
-            "taken": int(tk.sum()), "taken_pts": float(pts[tk].sum()), "taken_per": float(pts[tk].mean()) if tk.any() else 0.0,
-            "taken_win": float(win[tk].mean()) if tk.any() else 0.0,
-            "skipped": int((~tk).sum()), "skipped_pts": float(pts[~tk].sum()),
-            "skipped_winners": int((win & ~tk).sum()), "skipped_losers": int((~win & ~tk).sum()),
-            "skipped_winner_pts": float(pts[win & ~tk].sum()), "skipped_loser_pts": float(pts[~win & ~tk].sum())}
-
-
-def say(st: dict, label: str) -> str:
-    verdict = ("removed more losing points than winning" if st["skipped_pts"] < 0 else
-               "removed more winning points than losing" if st["skipped_pts"] > 0 else "no effect")
-    return (f"{label}: {st['n']} signals. All: {st['all_pts']:+.0f} pts ({st['all_per']:+.2f}/trade, "
-            f"{100 * st['all_win']:.0f}% win). Claude took {st['taken']}: {st['taken_pts']:+.0f} pts "
-            f"({st['taken_per']:+.2f}/trade, {100 * st['taken_win']:.0f}% win). Skipped {st['skipped']}: "
-            f"{st['skipped_winners']} winners ({st['skipped_winner_pts']:+.0f} pts) and {st['skipped_losers']} losers "
-            f"({st['skipped_loser_pts']:+.0f} pts) -> the filter {verdict} ({-st['skipped_pts']:+.0f} pts vs taking all).")
-
-
-def done_ids() -> dict:
-    if not DECISIONS.exists():
-        return {}
-    return {d["id"]: d for d in map(json.loads, DECISIONS.read_text(encoding="utf-8").splitlines())}
+def summary(positions: list[dict]) -> str:
+    done_ = [p for p in positions if p["points"] is not None]
+    pts = [p["points"] for p in done_]
+    if not pts:
+        return "no closed trades"
+    wins = sum(1 for x in pts if x > 0)
+    return (f"{len(pts)} trades ({sum(1 for p in done_ if len(p['units']) == 2)} with an add), {wins} won, "
+            f"{len(pts) - wins} lost, {sum(pts):+.1f} pts (${100 * sum(pts):+,.0f} on 1 lot)")
 
 
 def run_phase(args, phase: str) -> None:
     recs = load_ctx(args.start, args.end)
     if not recs:
         sys.exit("No context facts for those dates: run `build` first")
-    have = done_ids()
+    print("Loading candles...")
+    bars = load_bars(args.start, args.end)
+    recs = attach_index(recs, bars)
+    by_id = {r["id"]: r for r in recs}
+    have = done()
     days = sorted({r["id"][:10] for r in recs})
     windows = [days[k:k + args.window] for k in range(0, len(days), args.window)]
     version = len(list(VERSIONS.glob("v*.md"))) if VERSIONS.exists() else 0
-    print(f"{phase}: {len(recs)} signals, {len(windows)} windows of {args.window} trading days. "
-          f"Lessons version {version} ({'frozen' if phase == 'test' else 'updated after each window'}).")
-    allrows = []
+    print(f"{phase}: {len(recs)} signals, {len(windows)} windows of {args.window} trading days, stop {args.stop:g} / "
+          f"target {args.target:g}. Lessons version {version} ({'frozen' if phase == 'test' else 'updated after each window'}).")
+    state = {"les": lessons(), "version": version, "calls": 0}
+
+    def decide(rec, kind, st):
+        key = f"{rec['id']}|{kind}"
+        if key in have:
+            return {k: have[key][k] for k in ("take", "why", "who")}
+        d = ask_claude(rec, state["les"], args, st)
+        state["calls"] += 1
+        row = {"key": key, "id": rec["id"], "kind": kind, "phase": phase, "lessons_version": state["version"], **d}
+        with DECISIONS.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+        have[key] = row
+        return d
+
+    sim = Sim(bars, args, decide)
+    base = Sim(bars, args, lambda rec, kind, st: {"take": True, "why": "take every eligible signal", "who": "all"})
     for w, wd in enumerate(windows, 1):
         wset = set(wd)
         todo = [r for r in recs if r["id"][:10] in wset]
-        les = lessons()
-        new = [r for r in todo if r["id"] not in have]
-        if new:
-            stopped = None
-
-            def one(r):
-                nonlocal stopped
-                if stopped:
-                    return None
-                try:
-                    return judge(r, les, args)
-                except LimitHit as e:
-                    stopped = str(e)
-                    return None
-            with ThreadPoolExecutor(args.parallel) as ex:
-                calls = list(ex.map(one, new))
-            with DECISIONS.open("a", encoding="utf-8") as f:
-                for r, d in zip(new, calls):
-                    if d is None:
-                        continue                 # not judged: left for the next run
-                    row = {"id": r["id"], "phase": phase, "lessons_version": version, **d, "_outcome": r["_outcome"]}
-                    f.write(json.dumps(row) + "\n")
-                    have[r["id"]] = row
-            if stopped:
-                print(f"\nStopped: Claude's usage limit ({stopped}). Everything judged so far is saved; run the same "
-                      f"command again once the limit resets and it carries on from here.")
-                return
-        rows = [{**r, **{k: have[r["id"]][k] for k in ("take", "why")}} for r in todo]
-        allrows += rows
-        st = stats(rows)
-        print(say(st, f"  window {w}/{len(windows)} ({wd[0]} to {wd[-1]})"))
-        if phase == "train" and new and w < len(windows) + 1:
+        before = len(sim.rows)
+        new_calls = state["calls"]
+        try:
+            for r in todo:
+                sim.feed(r)
+                base.feed(r)
+        except LimitHit as e:
+            print(f"\nStopped: Claude's usage limit ({e}). Everything judged so far is saved; run the same command "
+                  f"again once the limit resets and it carries on from here.")
+            return
+        rows = sim.rows[before:]
+        print(f"  window {w}/{len(windows)} ({wd[0]} to {wd[-1]}): {len(todo)} signals, "
+              f"{sum(1 for r in rows if r['status'] != 'ignored')} decisions, {state['calls'] - new_calls} Claude calls.")
+        if phase == "train" and state["calls"] > new_calls:
             try:
-                ok = review(rows, les, version + 1, args)
+                if review(rows, by_id, bars, state["les"], state["version"] + 1, args):
+                    state["version"] += 1
+                    state["les"] = lessons()
+                    print(f"    lessons rewritten -> version {state['version']}")
             except LimitHit as e:
                 print(f"\nStopped before this window's review: Claude's usage limit ({e}). Run the same command again "
                       f"once it resets.")
                 return
-            if ok:
-                version += 1
-                print(f"    lessons rewritten -> version {version}")
-    print("\n" + say(stats(allrows), f"{phase.upper()} {args.start} to {args.end}"))
+    sim.finish()
+    base.finish()
+    print(f"\n{phase.upper()} {args.start} to {args.end}, {state['calls']} Claude calls this run.")
+    print(f"  Claude:              {summary(sim.positions)}")
+    print(f"  Every eligible signal: {summary(base.positions)}")
+    print(f"\nFor the chart, the wins/losses and every call: python tools\\context_loop.py report --html "
+          f"--from {args.start} --to {args.end}")
+
+
+# ------------------------------------------------------------------ report
+def replay(args) -> tuple[Sim, Sim, dict, dict]:
+    """Claude's run and the take-everything baseline over --from..--to, from the saved decisions (no Claude calls).
+    Stops at the first signal Claude hasn't judged yet."""
+    have = done()
+    recs = attach_index(load_ctx(args.start, args.end), bars := load_bars(args.start, args.end))
+    by_id = {r["id"]: r for r in recs}
+
+    class Missing(Exception):
+        pass
+
+    def decide(rec, kind, st):
+        key = f"{rec['id']}|{kind}"
+        if key not in have:
+            raise Missing
+        return {k: have[key][k] for k in ("take", "why", "who")}
+    sim = Sim(bars, args, decide)
+    base = Sim(bars, args, lambda rec, kind, st: {"take": True, "why": "take every eligible signal", "who": "all"})
+    for r in recs:
+        try:
+            sim.feed(r)
+        except Missing:
+            break
+        base.feed(r)
+    sim.finish()
+    base.finish()
+    return sim, base, bars, by_id
 
 
 def report(args) -> None:
-    have = list(done_ids().values())
-    if not have:
-        sys.exit("Nothing judged yet")
-    ctx = {r["id"]: r for r in load_ctx("2022-01-01", "2025-12-31")}
-    for phase in ("train", "test"):
-        rows = [{**ctx[d["id"]], **d} for d in have if d["phase"] == phase and d["id"] in ctx]
-        if not rows:
+    args.start = args.start or "2024-01-01"
+    args.end = args.end or "2025-12-31"
+    sim, base, bars, by_id = replay(args)
+    if not sim.rows:
+        sys.exit("Nothing judged in that range yet")
+    print(f"{args.start} to {args.end}")
+    print(f"  Claude:                {summary(sim.positions)}")
+    print(f"  Every eligible signal: {summary(base.positions)}")
+    asked = [r for r in sim.rows if r["status"] != "ignored"]
+    print(f"  {len(sim.rows)} signals: {len(asked)} decisions ({sum(1 for r in asked if r['take'])} taken), "
+          f"{len(sim.rows) - len(asked)} ignored while a position was open")
+    if args.html:
+        out = html_report(sim, base, bars, by_id, args)
+        print(f"  Report: {out}")
+
+
+def html_report(sim: Sim, base: Sim, bars: dict, by_id: dict, args) -> Path:
+    import base64
+    import io
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    idx = bars["idx"]
+    uk = lambda i: idx[i].tz_convert(UK).strftime("%a %d %b %H:%M")   # noqa: E731
+    fig, ax = plt.subplots(figsize=(11, 4.2), dpi=110)
+    for s_, label, colour in ((sim, "Claude's picks", "#089981"), (base, "Every eligible signal", "#9aa0a6")):
+        done_ = sorted((p for p in s_.positions if p["points"] is not None), key=lambda p: p["closed"])
+        if not done_:
             continue
-        print(say(stats(rows), phase.upper()))
-        by = pd.DataFrame([{"v": r["lessons_version"], "take": bool(r["take"]), "pts": r["_outcome"]["points"]} for r in rows
-                           if r["_outcome"]["result"] != "open"])
-        g = by.groupby(pd.cut(by.v, bins=min(6, by.v.nunique()) or 1))
-        if phase == "train" and by.v.nunique() > 1:
-            print("  As the lessons developed (skipped points: negative = the skips were losers, good):")
-            for k, x in g:
-                if len(x):
-                    print(f"    lessons {k}: {len(x)} signals, skipped {int((~x['take']).sum())}, skipped points "
-                          f"{x[~x['take']].pts.sum():+.0f}, taken {x[x['take']].pts.mean():+.2f}/trade vs all "
-                          f"{x.pts.mean():+.2f}")
+        t = [idx[done_[0]["opened"]]] + [idx[p["closed"]] for p in done_]
+        y = np.concatenate([[0], np.cumsum([p["points"] for p in done_])])
+        ax.step(t, y, where="post", label=f"{label} ({y[-1]:+.1f} pts)", color=colour, lw=2.2 if s_ is sim else 1.5)
+    ax.axhline(0, color="#555", lw=0.8)
+    ax.set_ylabel("points (1 unit = 1 lot = $100/pt)")
+    ax.legend(frameon=False)
+    ax.grid(alpha=0.25)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    chart = base64.b64encode(buf.getvalue()).decode()
+
+    pos = {p["pid"]: p for p in sim.positions}
+    chips = []
+    for p in sorted(sim.positions, key=lambda p: p["opened"]):
+        if p["points"] is None:
+            chips.append(f'<span class="chip open">open</span>')
+            continue
+        wl = "W" if p["points"] > 0 else "L"
+        add = " +add" if len(p["units"]) == 2 else ""
+        chips.append(f'<span class="chip {wl}" title="{p["side"]} {uk(p["opened"])}, {p["result"]}">'
+                     f'{wl} {p["points"]:+.1f}{add}</span>')
+
+    def esc(x):
+        return (str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+    trs = []
+    for r in sim.rows:
+        rec = by_id.get(r["id"])
+        if r["status"] == "ignored":
+            call, res = "ignored", "—"
+        else:
+            call = ("TAKE" if r["take"] else "SKIP") + (" (add)" if r["status"] == "add" else "")
+            if r["take"]:
+                p = pos.get(r.get("pid"))
+                res = ("open" if p is None or p["points"] is None else
+                       f'{"W" if p["points"] > 0 else "L"} {p["points"]:+.1f} ({p["result"]}, position)')
+            else:
+                rs, pts = standalone(rec, bars, args)
+                res = f"would have: {pts:+.1f} ({rs})"
+        cls = ("ign" if r["status"] == "ignored" else "take" if r["take"] else "skip")
+        trs.append(f'<tr class="{cls}"><td>{esc(r["time_uk"])}</td><td>{esc(r["side"])}</td>'
+                   f'<td>{r["entry"]:.2f}</td><td>{esc(call)}</td><td>{esc(r["why"])}</td><td>{esc(res)}</td></tr>')
+    asked = [r for r in sim.rows if r["status"] != "ignored"]
+    html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Signals: Claude's calls {args.start} to {args.end}</title>
+<style>
+body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#111;color:#e6e6e6;margin:28px;max-width:1150px}}
+h1{{font-size:22px;margin:0 0 4px}} .sub{{color:#9aa0a6;margin-bottom:18px}}
+.box{{background:#1b1b1b;border-radius:10px;padding:14px 16px;margin:14px 0}}
+.chip{{display:inline-block;padding:3px 8px;margin:3px;border-radius:6px;font-size:13px;font-variant-numeric:tabular-nums}}
+.W{{background:#0d3b33;color:#3fd1b0}} .L{{background:#4a1717;color:#ff7b7b}} .open{{background:#333;color:#bbb}}
+table{{border-collapse:collapse;width:100%;font-size:13px}} td,th{{padding:6px 8px;border-bottom:1px solid #2a2a2a;vertical-align:top;text-align:left}}
+th{{color:#9aa0a6;font-weight:600}} tr.ign td{{color:#666}} tr.skip td:nth-child(4){{color:#ff9f43}} tr.take td:nth-child(4){{color:#3fd1b0}}
+img{{width:100%;border-radius:8px;background:#fff}}
+</style></head><body>
+<h1>Clear Edge signals: Claude's calls</h1>
+<div class="sub">{args.start} to {args.end} &middot; stop {args.stop:g} / target {args.target:g} points, one position, one add &middot; {args.cost:g} pts spread per unit</div>
+<div class="box"><b>Claude:</b> {summary(sim.positions)}<br><b>Every eligible signal:</b> {summary(base.positions)}<br>
+<span class="sub">{len(sim.rows)} signals: {len(asked)} decisions ({sum(1 for r in asked if r['take'])} taken), {len(sim.rows) - len(asked)} ignored while a position was open.</span></div>
+<div class="box"><b>P&amp;L</b><br><img src="data:image/png;base64,{chart}"></div>
+<div class="box"><b>Wins and losses, in order</b> (points per position, both units)<br>{''.join(chips) or 'none'}</div>
+<div class="box"><b>Every signal and Claude's call</b> (UK time; "would have" = one unit from that entry on its own)
+<table><tr><th>Time</th><th>Side</th><th>Price</th><th>Call</th><th>Claude's reason</th><th>Result</th></tr>{''.join(trs)}</table></div>
+</body></html>"""
+    out = BASE / f"report_{args.start}_{args.end}.html"
+    out.write_text(html, encoding="utf-8")
+    return out
 
 
 def main() -> int:
@@ -380,7 +623,6 @@ def main() -> int:
     ap.add_argument("--from", dest="start")
     ap.add_argument("--to", dest="end")
     ap.add_argument("--window", type=int, default=10, help="trading days per window (train: lessons updated after each)")
-    ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--stop", type=float, default=STOP_PTS)
     ap.add_argument("--target", type=float, default=TARGET_PTS)
     ap.add_argument("--hours", type=float, default=8)
@@ -389,6 +631,7 @@ def main() -> int:
     ap.add_argument("--model", default="haiku", help="model for the per-signal calls (haiku is far cheaper on the "
                                                     "usage limit; sonnet / opus for better calls)")
     ap.add_argument("--review-model", default="sonnet", help="model for the lesson rewrite after each window")
+    ap.add_argument("--html", action="store_true", help="report: write the P&L chart, wins/losses and every call")
     ap.add_argument("--no-claude", action="store_true")
     args = ap.parse_args()
     S = yaml.safe_load((ROOT / "config" / "settings.yaml").read_text(encoding="utf-8"))
