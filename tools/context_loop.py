@@ -57,13 +57,34 @@ from signals.clear_edge import ema, htf_ema  # noqa: E402
 from signals.context import Book  # noqa: E402
 from signals.detect import Detector  # noqa: E402
 from signals.judge import run_claude  # noqa: E402
-from recent import CHOSEN, STOP_PTS, TARGET_PTS, play  # noqa: E402
+from recent import CHOSEN, STOP_PTS, TARGET_PTS, VARIANTS, play  # noqa: E402
 
 BASE = ROOT / "research" / "context_loop"
 CTX = BASE / "contexts"
 DECISIONS = BASE / "decisions.jsonl"
 LESSONS = ROOT / "vault" / "ContextLessons.md"
 VERSIONS = BASE / "lessons"
+SPEC = CHOSEN
+
+
+def set_variant(name: str, start_lessons: str | None) -> None:
+    """--variant: another signal setting (tools/recent.VARIANTS), with its own context facts, decisions and lessons
+    in research/context_loop/<variant>/, so runs on different settings never mix. The variant's lessons start from
+    --start-lessons (a saved lessons version), so two runs can start from the same lessons."""
+    global CTX, DECISIONS, LESSONS, VERSIONS, SPEC
+    if name not in VARIANTS:
+        sys.exit(f"Unknown variant {name}: {', '.join(VARIANTS)}")
+    SPEC = VARIANTS[name]
+    if name == "main":
+        return
+    vb = BASE / name
+    CTX, DECISIONS, VERSIONS, LESSONS = vb / "contexts", vb / "decisions.jsonl", vb / "lessons", vb / "lessons.md"
+    if start_lessons and not LESSONS.exists():
+        src = Path(start_lessons)
+        if not src.exists():
+            sys.exit(f"--start-lessons: {src} not found")
+        LESSONS.parent.mkdir(parents=True, exist_ok=True)
+        LESSONS.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
 UK = "Europe/London"
 
 START_LESSONS = """\
@@ -94,8 +115,8 @@ def build(args, S: dict) -> None:
     N = len(df)
     o, h, l, c = (df[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
     det = Detector(df)
-    b, s = det.alerts(CHOSEN)
-    e34 = ema(c, CHOSEN["ema_period"])
+    b, s = det.alerts(SPEC)
+    e34 = ema(c, SPEC["ema_period"])
     htf = htf_ema(df, 240, 89)                 # the 4-hour 89 EMA as context (the signal no longer needs it)
     side34 = np.sign(c - e34)
     sideH = np.sign(c - htf)
@@ -113,7 +134,7 @@ def build(args, S: dict) -> None:
     pdl = daily.l.shift(1).reindex(tday).to_numpy()
     bars = int(args.hours * 20)
     CTX.mkdir(parents=True, exist_ok=True)
-    for m in pd.period_range("2022-01", "2025-12", freq="M"):
+    for m in pd.period_range((args.start or "2022-01")[:7], (args.end or "2025-12")[:7], freq="M"):
         f = CTX / f"{m}.jsonl"
         if f.exists():
             continue
@@ -479,7 +500,8 @@ def run_phase(args, phase: str) -> None:
     print(f"\n{phase.upper()} {args.start} to {args.end}, {state['calls']} Claude calls this run.")
     print(f"  Claude:              {summary(sim.positions)}")
     print(f"  Every eligible signal: {summary(base.positions)}")
-    print(f"\nFor the chart, the wins/losses and every call: python tools\\context_loop.py report --html "
+    var = f" --variant {args.variant}" if args.variant != "main" else ""
+    print(f"\nFor the chart, the wins/losses and every call: python tools\\context_loop.py report --html{var} "
           f"--from {args.start} --to {args.end}")
 
 
@@ -611,7 +633,7 @@ img{{width:100%;border-radius:8px;background:#fff}}
 <div class="box"><b>Every signal and Claude's call</b> (UK time; "would have" = one unit from that entry on its own)
 <table><tr><th>Time</th><th>Side</th><th>Price</th><th>Call</th><th>Claude's reason</th><th>Result</th></tr>{''.join(trs)}</table></div>
 </body></html>"""
-    out = BASE / f"report_{args.start}_{args.end}.html"
+    out = (DECISIONS.parent) / f"report_{args.start}_{args.end}.html"
     out.write_text(html, encoding="utf-8")
     return out
 
@@ -633,7 +655,11 @@ def main() -> int:
     ap.add_argument("--review-model", default="sonnet", help="model for the lesson rewrite after each window")
     ap.add_argument("--html", action="store_true", help="report: write the P&L chart, wins/losses and every call")
     ap.add_argument("--no-claude", action="store_true")
+    ap.add_argument("--variant", default="main", help=f"signal settings: {', '.join(VARIANTS)} (tools/recent.VARIANTS)")
+    ap.add_argument("--start-lessons", help="a variant's first run: start from this lessons file "
+                                            "(e.g. research/context_loop/lessons/v002.md)")
     args = ap.parse_args()
+    set_variant(args.variant, args.start_lessons)
     S = yaml.safe_load((ROOT / "config" / "settings.yaml").read_text(encoding="utf-8"))
     BASE.mkdir(parents=True, exist_ok=True)
     if args.what == "build":

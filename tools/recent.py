@@ -31,6 +31,9 @@ from signals.detect import DEFAULT, Detector  # noqa: E402
 # (Before: regime 200, HTF lock 240-min 89 EMA, 10 / 20.)
 CHOSEN = {**DEFAULT, "trigger": "pullback", "ema_period": 34, "regime_len": 72, "regime_open": True, "slope_len": 13,
           "slope_bars": 8, "slope_pts": 0.2, "slope_atr": None, "htf_minutes": None}
+# Variants for comparisons (tools/context_loop.py --variant): same settings, one change each
+VARIANTS = {"main": CHOSEN,
+            "slope01": {**CHOSEN, "slope_pts": 0.1}}     # slope minimum 0.1 instead of 0.2: about twice the signals
 STOP_PTS, TARGET_PTS = 10.0, 20.0     # Thomas, 10 Dec: 10 / 20 with one add (tools/context_loop.py)
 
 
